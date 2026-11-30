@@ -5,18 +5,23 @@ import { ApiHelper, Locale } from "@churchapps/apphelper";
 import { PeopleSearchResults, PeopleColumns } from "./components";
 import { Box, Typography, Stack, Button, TextField, Dialog, DialogTitle, DialogContent, DialogActions, Snackbar, Alert, CircularProgress, Checkbox, FormControl, FormControlLabel, InputLabel, MenuItem, Select, Skeleton } from "@mui/material";
 import { B1AdminPersonHelper, EnvironmentHelper } from "../helpers";
+import { type PersonFieldInterface, type PersonFieldValueInterface } from "../helpers/Interfaces";
+import { formatFieldValue } from "../helpers/PersonFieldHelper";
 import { withBase } from "../helpers/basePath";
 import { PeopleSearch } from "./components/PeopleSearch";
 import { SavedLists, type ListConditions, type ListInterface } from "./components/SavedLists";
 import { buildRulesFromCriteria } from "./components/listRules";
 import { type ActiveFilter } from "./components/AdvancedPeopleSearch";
 import { Add as AddIcon, HomeOutlined as HouseholdsIcon, PersonSearch as PersonSearchIcon, TableRowsOutlined as TableIcon } from "@mui/icons-material";
-import { EmptyState, ExportButton, HeaderPrimaryButton, HeaderTextButton, PageContainer, PageHeader, Surface, ViewToggle } from "../components/ui";
+import { EmptyState, ExportButton, FilterChip, HeaderPrimaryButton, HeaderTextButton, PageContainer, PageHeader, Surface, ViewToggle } from "../components/ui";
 import { CreatePerson } from "../components";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DirectoryHouseholds, groupHouseholds } from "./components/DirectoryHouseholds";
 import { PeopleBulkActions } from "./components/bulk/PeopleBulkActions";
 import { type BulkResult } from "./components/bulk/BulkFieldDialog";
+import { PossibleDuplicates } from "./components/PossibleDuplicates";
+import { addCustomFieldColumns, addManifestColumns, type PersonFieldValueMap } from "./peopleExport";
+import { TableColumnsButton, useTableCustomization } from "../customizations";
 
 interface BulkDeleteResponse {
   success: boolean;
@@ -27,7 +32,7 @@ interface BulkDeleteResponse {
 const INITIAL_PAGE_SIZE = 50;
 
 // Same people in any order. The first page differs in length, so it never matches the full directory.
-const samePeople = (a: PersonInterface[], b: PersonInterface[]) => {
+const samePeople = (a: PersonInterface[] | null, b: PersonInterface[] | null) => {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
   const ids = new Set(b.map((p) => p.id));
@@ -35,7 +40,7 @@ const samePeople = (a: PersonInterface[], b: PersonInterface[]) => {
 };
 
 const EXPORT_LABEL_KEYS = [
-  "address", "address1", "address2", "age", "anniversary", "birthDate", "campusId", "churchId", "city", "contactCity", "contactEmail", "contactState", "contactZip", "conversationId", "display", "first", "last", "middle", "middleName", "mobilePhone", "nametagNotes", "nick", "optedOut", "phone", "photo", "photoUpdated", "state", "workPhone", "firstName", "lastName", "gender", "membershipStatus", "id", "householdId"
+  "address", "address1", "address2", "age", "anniversary", "birthDate", "campusId", "churchId", "city", "contactCity", "contactEmail", "contactState", "contactZip", "conversationId", "display", "first", "last", "middle", "middleName", "mobilePhone", "nametagNotes", "nick", "optedOut", "phone", "photo", "photoUpdated", "state", "workPhone", "firstName", "lastName", "gender", "membershipStatus", "id", "householdId", "grade", "school"
 ];
 
 const formatHeader = (key: string): string => {
@@ -49,12 +54,33 @@ const formatHeader = (key: string): string => {
   return result.charAt(0).toUpperCase() + result.slice(1);
 };
 
+// One request per field: the Api has no endpoint that returns every field's values at once.
+const loadFieldValues = async (fields: PersonFieldInterface[]) => {
+  const values: PersonFieldValueMap = {};
+  let failed = false;
+  await Promise.all(fields.map(async (field) => {
+    if (!field.id) return;
+    try {
+      const rows: PersonFieldValueInterface[] | null = await ApiHelper.get("/personfieldvalues/field/" + field.id, "MembershipApi");
+      const byPerson: Record<string, string> = {};
+      (rows || []).forEach((v) => { if (v.personId) byPerson[v.personId] = v.value || ""; });
+      values[field.id] = byPerson;
+    } catch {
+      failed = true;
+    }
+  }));
+  return { values, failed };
+};
+
+const NO_PEOPLE: PersonInterface[] = [];
+
 export const PeoplePage = memo(() => {
   const [searchResults, setSearchResults] = React.useState<PersonInterface[] | null>(null);
   const [selectedColumns, setSelectedColumns] = React.useState<string[]>(["photo", "displayName"]);
   const [isSearchPerformed, setIsSearchPerformed] = React.useState(false);
   const [selectedListFilters, setSelectedListFilters] = React.useState<Record<string, ActiveFilter> | undefined>(undefined);
   const [selectedListId, setSelectedListId] = React.useState<string | undefined>(undefined);
+  const [showDuplicates, setShowDuplicates] = React.useState(false);
   // Remounts PeopleSearch so "Everyone" / list picks start from a clean field and panels.
   const [searchKey, setSearchKey] = React.useState(0);
   const [view, setView] = React.useState<"households" | "table">(() => {
@@ -73,8 +99,11 @@ export const PeoplePage = memo(() => {
   const [loadAll, setLoadAll] = React.useState(false);
   const [allPeople, setAllPeople] = React.useState<PersonInterface[]>([]);
   const [maybeMore, setMaybeMore] = React.useState(true);
-  // Export from the unfiltered directory loads everyone first; only the first page is on screen until then.
+  // An Export click that has to load something first: the rest of the unfiltered directory (only its
+  // first page is on screen until then), the church's custom field values, or both.
   const [exportPending, setExportPending] = React.useState(false);
+  // Custom field values for the export being prepared. Loaded by an Export click, never on page load.
+  const [exportFieldValues, setExportFieldValues] = React.useState<PersonFieldValueMap | null>(null);
   const exportRef = React.useRef<HTMLDivElement>(null);
   const [toast, setToast] = React.useState<{ open: boolean; message: string; severity: "success" | "error" }>({
     open: false,
@@ -91,6 +120,11 @@ export const PeoplePage = memo(() => {
 
   const listRequestRef = React.useRef(0);
   const householdsQuery = useQuery<HouseholdInterface[]>({ queryKey: ["/households", "MembershipApi"], placeholderData: [] });
+  const fieldsQuery = useQuery<PersonFieldInterface[]>({ queryKey: ["/personfields", "MembershipApi"], placeholderData: [] });
+  const customFields = React.useMemo(() => (Array.isArray(fieldsQuery.data) ? fieldsQuery.data : []), [fieldsQuery.data]);
+  const exportNeedsPeople = !isSearchPerformed && !loadAll && maybeMore;
+  // The field list is still loading, or the church has custom fields and this export has not loaded their values.
+  const exportNeedsFields = !!searchResults?.length && (fieldsQuery.isPlaceholderData || (customFields.length > 0 && !exportFieldValues));
 
   const changeView = useCallback((next: "households" | "table") => {
     setView(next);
@@ -123,7 +157,10 @@ export const PeoplePage = memo(() => {
     { key: "birthDay", label: Locale.label("people.peoplePage.bDayNo"), shortName: Locale.label("people.peoplePage.bDay") },
     { key: "age", label: Locale.label("person.age"), shortName: Locale.label("person.age") },
     { key: "gender", label: Locale.label("person.gender"), shortName: Locale.label("person.gender") },
+    { key: "grade", label: Locale.label("person.grade"), shortName: Locale.label("person.grade") },
+    { key: "school", label: Locale.label("person.school"), shortName: Locale.label("person.school") },
     { key: "membershipStatus", label: Locale.label("person.membershipStatus"), shortName: Locale.label("person.membershipStatus") },
+    { key: "donorNumber", label: Locale.label("people.personEdit.donorNumber"), shortName: Locale.label("people.personEdit.donorNumber") },
     { key: "campus", label: Locale.label("person.campus"), shortName: Locale.label("person.campus") },
     { key: "maritalStatus", label: Locale.label("person.maritalStatus"), shortName: Locale.label("person.married") },
     { key: "anniversary", label: Locale.label("person.anniversary"), shortName: Locale.label("person.anniversary") },
@@ -134,6 +171,17 @@ export const PeoplePage = memo(() => {
     // omitting it here also suppresses a stale deleteOption saved in localStorage.
     ...(canEdit ? [{ key: "deleteOption", label: Locale.label("people.peoplePage.deleteOp"), shortName: Locale.label("common.delete") }] : [])
   ];
+
+  // people.directory customization: extra columns, relabels and row actions a church's packs add. Rows (and with
+  // them the custom-value batch query) are passed only while the table shows or an export is being prepared, so
+  // the default Households view makes no extra requests.
+  const directoryTable = useTableCustomization({
+    tableId: "people.directory",
+    builtInColumns: columns.map((c) => ({ id: c.key, label: c.shortName })),
+    rows: view === "table" || exportPending ? searchResults || NO_PEOPLE : NO_PEOPLE,
+    getRowId: (p: PersonInterface) => p.id
+  });
+  const manifestPickerColumns = directoryTable.pickerColumns.filter((c) => !c.builtIn);
 
   const handleToggleColumn = (key: string) => {
     const sc = [...selectedColumns];
@@ -182,6 +230,7 @@ export const PeoplePage = memo(() => {
 
   const clearAll = useCallback(() => {
     listRequestRef.current++;
+    setShowDuplicates(false);
     setSelectedListId(undefined);
     setSelectedListFilters(undefined);
     setSaveableCriteria(null);
@@ -199,19 +248,43 @@ export const PeoplePage = memo(() => {
     setSearchResults(allPeople);
   }, [allPeople, isSearchPerformed, peopleQuery.isFetching]);
 
+  const handleShowDuplicates = useCallback(() => {
+    clearAll();
+    setSearchKey((k) => k + 1);
+    setShowDuplicates(true);
+  }, [clearAll]);
+
+  const handleDuplicatesMerged = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["/people/list", "MembershipApi"] });
+    queryClient.invalidateQueries({ queryKey: [`/people/list?pageSize=${INITIAL_PAGE_SIZE}`, "MembershipApi"] });
+  }, [queryClient]);
+
   const handleShowAll = useCallback(() => {
     setLoadAll(true);
   }, []);
 
-  const handleExportAll = useCallback(() => {
+  const handleExportRequest = useCallback(() => {
     setExportPending(true);
-    setLoadAll(true);
-  }, []);
+    if (exportNeedsPeople) setLoadAll(true);
+  }, [exportNeedsPeople]);
 
   React.useEffect(() => {
-    // Wait until the whole directory is the current result set, then click the real download link.
+    if (!exportPending || fieldsQuery.isPlaceholderData || customFields.length === 0 || exportFieldValues) return;
+    let cancelled = false;
+    loadFieldValues(customFields).then((result) => {
+      if (cancelled) return;
+      setExportFieldValues(result.values);
+      if (result.failed) setToast({ open: true, message: Locale.label("people.peoplePage.exportFieldsFailed"), severity: "error" });
+    });
+    return () => { cancelled = true; };
+  }, [exportPending, fieldsQuery.isPlaceholderData, customFields, exportFieldValues]);
+
+  React.useEffect(() => {
+    // Wait until the custom field values are in and, unless a search is showing, the whole directory is the
+    // current result set, then click the real download link.
     // The table may re-sort the list into a new array, so compare people rather than the array reference.
-    if (!exportPending || !loadAll || maybeMore || peopleQuery.isFetching || !samePeople(searchResults, allPeople)) return;
+    if (!exportPending || exportNeedsFields || directoryTable.valuesLoading) return;
+    if (!isSearchPerformed && (maybeMore || peopleQuery.isFetching || !samePeople(searchResults, allPeople))) return;
     let tries = 0;
     const timer = setInterval(() => {
       const link = exportRef.current?.querySelector("a");
@@ -219,10 +292,14 @@ export const PeoplePage = memo(() => {
         clearInterval(timer);
         setExportPending(false);
         link?.click();
+        // Dropped so the next export reloads them instead of reusing values that may have changed.
+        setExportFieldValues(null);
       }
     }, 100);
     return () => clearInterval(timer);
-  }, [exportPending, loadAll, maybeMore, peopleQuery.isFetching, searchResults, allPeople]);
+  }, [
+    exportPending, exportNeedsFields, directoryTable.valuesLoading, isSearchPerformed, maybeMore, peopleQuery.isFetching, searchResults, allPeople
+  ]);
 
   const handleSelectList = useCallback((list: ListInterface) => {
     const conditions = list.conditions;
@@ -234,6 +311,7 @@ export const PeoplePage = memo(() => {
       if (requestId === listRequestRef.current) setToast({ open: true, message: Locale.label("common.error"), severity: "error" });
     };
     setIsSearchPerformed(true);
+    setShowDuplicates(false);
     setSelectedListId(list.id);
     setSearchKey((k) => k + 1);
     // Server-eval for match-any and household-inclusion; client-eval for plain all-match.
@@ -266,7 +344,9 @@ export const PeoplePage = memo(() => {
     setSaveListDialog((d) => ({ ...d, saving: true }));
     try {
       // Rules tree is canonical server query; conditions blob allows re-seeding for edit.
-      const rules = buildRulesFromCriteria(saveableCriteria, saveListDialog.match);
+      const needsGroups = !Array.isArray(saveableCriteria) && Object.values(saveableCriteria).some((f) => f.field === "groupCategory");
+      const groups = needsGroups ? await ApiHelper.get("/groups", "MembershipApi") : [];
+      const rules = buildRulesFromCriteria(saveableCriteria, saveListDialog.match, groups);
       await ApiHelper.post("/lists", [
         {
           name: saveListDialog.name.trim(),
@@ -369,11 +449,11 @@ export const PeoplePage = memo(() => {
   };
 
   const getExportData = (people: PersonInterface[]) => {
-    return people.map((person) => {
+    const rows = people.map((person) => {
       const { name, contactInfo, ...rest } = person;
       const photoUrl = person.photo ? (person.photo.startsWith("http") ? person.photo : (EnvironmentHelper.Common.ContentRoot + person.photo)) : "";
 
-      const rawExport: any = {
+      const rawExport: Record<string, unknown> = {
         ...rest,
         photo: photoUrl,
 
@@ -400,13 +480,22 @@ export const PeoplePage = memo(() => {
         contactEmail: contactInfo?.email
       };
 
-      const formattedExport: any = {};
+      const formattedExport: Record<string, unknown> = {};
       Object.keys(rawExport).forEach((key) => {
         formattedExport[formatHeader(key)] = rawExport[key];
       });
 
       return formattedExport;
     });
+    const collisionHeader = (name: string) => Locale.label("people.peoplePage.exportCustomColumn").replace("{name}", () => name);
+    const withFields = exportFieldValues
+      ? addCustomFieldColumns(rows, people.map((person) => person.id), customFields, exportFieldValues, { formatValue: formatFieldValue, collisionHeader })
+      : rows;
+    if (!directoryTable.active) return withFields;
+    const plainCustom = new Set(directoryTable.customColumns.filter((c) => !c.expr && !!c.bind?.startsWith("custom.")).map((c) => `custom_${c.id}`));
+    const headers = directoryTable.getExportHeaders().filter((h) => !plainCustom.has(h.key));
+    const extras = directoryTable.getExportData(people.map(() => ({})), people);
+    return addManifestColumns(withFields, extras, headers, collisionHeader);
   };
 
   const householdNames = React.useMemo(() => {
@@ -461,6 +550,7 @@ export const PeoplePage = memo(() => {
           toggleAllVisiblePeople={toggleAllVisiblePeople}
           currentPersonId={currentPersonId}
           showCreatePerson={false}
+          tableCustomization={directoryTable}
         />
       );
     }
@@ -487,12 +577,22 @@ export const PeoplePage = memo(() => {
         </HeaderTextButton>
         {searchResults && (
           <Box ref={exportRef} data-testid="people-export">
-            {!isSearchPerformed && !loadAll && maybeMore
-              ? <ExportButton data={[]} text={Locale.label("people.peoplePage.export")} onRequestData={handleExportAll} />
+            {exportNeedsPeople || exportNeedsFields
+              ? <ExportButton data={[]} text={Locale.label("people.peoplePage.export")} onRequestData={handleExportRequest} />
               : <ExportButton data={getExportData(searchResults)} filename="people.csv" text={Locale.label("people.peoplePage.export")} />}
           </Box>
         )}
         <PeopleColumns selectedColumns={selectedColumns} toggleColumn={handleToggleColumn} columns={columns} />
+        {directoryTable.active && manifestPickerColumns.length > 0 && (
+          <TableColumnsButton
+            tableId="people.directory"
+            columns={manifestPickerColumns}
+            isColumnVisible={directoryTable.isColumnVisible}
+            setColumnVisible={(id, on) => { directoryTable.setColumnVisible(id, on); changeView("table"); }}
+            resetToChurchDefault={directoryTable.resetToChurchDefault}
+            hasUserOverrides={directoryTable.hasUserOverrides}
+          />
+        )}
         {canSaveList && (
           <HeaderTextButton onClick={() => setSaveListDialog({ ...emptySaveListDialog, open: true })}>
             {Locale.label("people.lists.saveAs")}
@@ -508,13 +608,24 @@ export const PeoplePage = memo(() => {
       <PageContainer>
         <Surface>
           <Stack spacing={3}>
-            <SavedLists onSelect={handleSelectList} onClear={handleEveryone} selectedId={selectedListId} canManage={canEdit} />
+            <SavedLists
+              onSelect={handleSelectList}
+              onClear={handleEveryone}
+              selectedId={showDuplicates ? "possibleDuplicates" : selectedListId}
+              canManage={canEdit}
+              builtInChips={canEdit && (
+                <FilterChip selected={showDuplicates} onClick={handleShowDuplicates} data-testid="people-possible-duplicates">
+                  {Locale.label("people.possibleDuplicates.title")}
+                </FilterChip>
+              )}
+            />
 
             <PeopleSearch
               key={searchKey}
               updateSearchResults={(people) => {
                 setSearchResults(people);
                 setIsSearchPerformed(true);
+                setShowDuplicates(false);
               }}
               resetSearchResults={resetSearchResults}
               onClear={clearAll}
@@ -523,7 +634,7 @@ export const PeoplePage = memo(() => {
               onReportCriteria={setSaveableCriteria}
             />
 
-            <Box>
+            {showDuplicates ? <PossibleDuplicates onMerged={handleDuplicatesMerged} /> : (<Box>
               <Stack direction="row" justifyContent="space-between" alignItems="center" useFlexGap flexWrap="wrap" spacing={1} sx={{ minHeight: 40 }} data-testid="people-results-bar">
                 {canEdit && selectedPersonIds.length > 0 ? (
                   <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap">
@@ -567,7 +678,7 @@ export const PeoplePage = memo(() => {
                   </Button>
                 </Box>
               )}
-            </Box>
+            </Box>)}
 
             {canEdit && (
               <Box id="createPersonForm" sx={{ borderTop: 1, borderColor: "divider", pt: 3 }}>
@@ -604,6 +715,7 @@ export const PeoplePage = memo(() => {
                 <MenuItem value="none">{Locale.label("people.lists.householdNone")}</MenuItem>
                 <MenuItem value="children">{Locale.label("people.lists.householdChildren")}</MenuItem>
                 <MenuItem value="household">{Locale.label("people.lists.householdAll")}</MenuItem>
+                <MenuItem value="adults">{Locale.label("people.lists.householdAdults")}</MenuItem>
               </Select>
             </FormControl>
             <FormControlLabel

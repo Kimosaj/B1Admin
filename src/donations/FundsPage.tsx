@@ -5,22 +5,42 @@ import { Link } from "react-router-dom";
 import { Permissions } from "@churchapps/apphelper";
 import { type FundInterface } from "@churchapps/helpers";
 import { Table, TableBody, TableCell, TableRow, Box, Link as MuiLink, Typography, Stack } from "@mui/material";
-import { Add as AddIcon, VolunteerActivism as FundIcon } from "@mui/icons-material";
+import { Add as AddIcon, QrCode2 as QrCodeIcon, VolunteerActivism as FundIcon } from "@mui/icons-material";
 import { useQuery } from "@tanstack/react-query";
-import { PageHeader, PageContainer, Surface, EmptyState, ExportButton, HeaderPrimaryButton, ResultsBar, StatusBadge, SortableTableHead, TextAction, VerbRow, hoverRowSx, tableScrollSx } from "../components/ui";
+import { PageHeader, PageContainer, Surface, EmptyState, ExportButton, HeaderPrimaryButton, HeaderSecondaryButton, ResultsBar, StatusBadge, SortableTableHead, TextAction, VerbRow, hoverRowSx, tableScrollSx } from "../components/ui";
 import { useSortableData } from "../hooks";
 import { useRequirePermission } from "../hooks";
+import { CustomCell, ROW_ACTIONS_COLUMN, TableColumnsButton, toSortableColumns, useTableCustomization, exportHeadersWithCustom } from "../customizations";
+
+const getFundId = (f: FundInterface) => f.id;
 
 export const FundsPage = () => {
   const [editFundId, setEditFundId] = React.useState("notset");
-  const [linkFund, setLinkFund] = React.useState<FundInterface | null>(null);
+  // A fund opens its own link; "page" opens the plain giving-page link.
+  const [linkFund, setLinkFund] = React.useState<FundInterface | "page" | null>(null);
 
   const funds = useQuery<FundInterface[]>({
     queryKey: ["/funds", "GivingApi"],
     placeholderData: []
   });
 
-  const { sorted: sortedFunds, sortBy, sortDirection, handleSort } = useSortableData<FundInterface>(funds.data || []);
+  const nativeColumns = {
+    name: { key: "name", label: Locale.label("common.name"), sortable: true },
+    taxDeductible: { key: "taxDeductible", label: Locale.label("donations.fundsPage.taxStatus") },
+    edit: { key: "edit", label: "", align: "right" as const }
+  };
+  const tc = useTableCustomization<FundInterface>({
+    tableId: "funds.list",
+    builtInColumns: [
+      { id: "name", label: nativeColumns.name.label, sortable: true },
+      { id: "taxDeductible", label: nativeColumns.taxDeductible.label },
+      { id: "edit", label: "" }
+    ],
+    rows: funds.data || [],
+    getRowId: getFundId
+  });
+
+  const { sorted: sortedFunds, sortBy, sortDirection, handleSort } = useSortableData<FundInterface>(funds.data || [], tc.defaultSort?.column || "", tc.defaultSort?.direction || "asc", tc.comparators);
 
   const openFund = (id: string) => {
     setEditFundId(id);
@@ -47,7 +67,7 @@ export const FundsPage = () => {
     if (sortedFunds.length === 0) {
       result.push(
         <TableRow key="0">
-          <EmptyState variant="table" colSpan={3} icon={<FundIcon />} title={Locale.label("donations.funds.noFund")} />
+          <EmptyState variant="table" colSpan={tc.active ? tc.columns.length + (tc.rowActions.length ? 1 : 0) : 3} icon={<FundIcon />} title={Locale.label("donations.funds.noFund")} />
         </TableRow>
       );
       return result;
@@ -68,15 +88,17 @@ export const FundsPage = () => {
         </Typography>
       );
 
-      result.push(
-        <TableRow key={i} sx={hoverRowSx}>
-          <TableCell>
+      const builtInCells: Record<string, React.ReactNode> = {
+        name: (
+          <TableCell key="name">
             <Stack direction="row" spacing={1} alignItems="center">
               {fundLink}
               {f.visible === false && <StatusBadge>{Locale.label("donations.funds.hidden")}</StatusBadge>}
             </Stack>
           </TableCell>
-          <TableCell>
+        ),
+        taxDeductible: (
+          <TableCell key="taxDeductible">
             <Box component="p" sx={{ m: 0 }}>
               {f.taxDeductible ? (
                 <StatusBadge tone="success" variant="dot">{Locale.label("donations.fundsPage.taxDeductible")}</StatusBadge>
@@ -85,12 +107,21 @@ export const FundsPage = () => {
               )}
             </Box>
           </TableCell>
-          <TableCell align="right">
+        ),
+        edit: (
+          <TableCell key="edit" align="right">
             <VerbRow sx={{ justifyContent: "flex-end" }}>
               {canViewFund && <TextAction small data-testid={`giving-link-${i}`} onClick={() => setLinkFund(f)}>{Locale.label("donations.givingLink.button")}</TextAction>}
               {canEdit && <TextAction small data-cy={`edit-${i}`} onClick={() => openFund(f.id || "")}>{Locale.label("common.edit")}</TextAction>}
             </VerbRow>
           </TableCell>
+        )
+      };
+
+      result.push(
+        <TableRow key={i} sx={hoverRowSx}>
+          {tc.columns.map((c) => (c.builtIn ? builtInCells[c.id] ?? <TableCell key={c.id} /> : <CustomCell key={c.id} tc={tc} row={f} col={c} />))}
+          {tc.rowActions.length > 0 && <TableCell key={ROW_ACTIONS_COLUMN} align="right">{tc.renderRowActions(f)}</TableCell>}
         </TableRow>
       );
     }
@@ -105,11 +136,7 @@ export const FundsPage = () => {
           <Table sx={{ minWidth: 650 }}>
             {sortedFunds.length > 0 && (
               <SortableTableHead
-                columns={[
-                  { key: "name", label: Locale.label("common.name"), sortable: true },
-                  { key: "taxDeductible", label: Locale.label("donations.fundsPage.taxStatus") },
-                  { key: "edit", label: "", align: "right" }
-                ]}
+                columns={tc.active ? toSortableColumns(tc, nativeColumns) : [nativeColumns.name, nativeColumns.taxDeductible, nativeColumns.edit]}
                 sortBy={sortBy}
                 sortDirection={sortDirection}
                 onSort={handleSort}
@@ -130,7 +157,10 @@ export const FundsPage = () => {
   return (
     <>
       <PageHeader title={Locale.label("donations.donations.funds")} subtitle={Locale.label("donations.fundsPage.subtitle")}>
-        {(funds.data?.length || 0) > 0 && <ExportButton data={funds.data || []} filename="funds.csv" text={Locale.label("donations.fundsPage.export")} />}
+        <HeaderSecondaryButton startIcon={<QrCodeIcon />} onClick={() => setLinkFund("page")} data-testid="giving-page-link-button">{Locale.label("donations.givingLink.pageButton")}</HeaderSecondaryButton>
+        {(funds.data?.length || 0) > 0 && (tc.active
+          ? <ExportButton data={tc.getExportData(funds.data || [])} customHeaders={exportHeadersWithCustom(funds.data || [], tc.getExportHeaders())} filename="funds.csv" text={Locale.label("donations.fundsPage.export")} />
+          : <ExportButton data={funds.data || []} filename="funds.csv" text={Locale.label("donations.fundsPage.export")} />)}
         {canEdit && <HeaderPrimaryButton startIcon={<AddIcon />} onClick={() => openFund("")} data-testid="add-fund-button">{Locale.label("donations.fundsPage.addFund")}</HeaderPrimaryButton>}
       </PageHeader>
 
@@ -138,7 +168,7 @@ export const FundsPage = () => {
         <Surface>
           <Stack spacing={3}>
             {!funds.isLoading && (
-              <ResultsBar>
+              <ResultsBar end={tc.active ? <TableColumnsButton tableId="funds.list" columns={tc.pickerColumns} isColumnVisible={tc.isColumnVisible} setColumnVisible={tc.setColumnVisible} resetToChurchDefault={tc.resetToChurchDefault} hasUserOverrides={tc.hasUserOverrides} lockedIds={["name"]} /> : undefined}>
                 <Typography variant="body2" color="text.secondary">{Locale.label("donations.fundsPage.fundCount", "{count} funds").replace("{count}", sortedFunds.length.toString())}</Typography>
               </ResultsBar>
             )}
@@ -150,7 +180,7 @@ export const FundsPage = () => {
         </Surface>
       </PageContainer>
 
-      {linkFund && <GivingLinkDialog fund={linkFund} onClose={() => setLinkFund(null)} />}
+      {linkFund && <GivingLinkDialog fund={linkFund === "page" ? null : linkFund} onClose={() => setLinkFund(null)} />}
     </>
   );
 };

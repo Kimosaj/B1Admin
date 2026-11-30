@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, memo, type JSX } from
 import { Link, useNavigate } from "react-router-dom";
 import { B1AdminPersonHelper } from ".";
 import { CreatePerson } from "../../components";
-import { type PersonInterface } from "@churchapps/helpers";
+import { type FormInterface, type FormSubmissionInterface, type PersonInterface, type QuestionInterface } from "@churchapps/helpers";
 import { PersonHelper, Loading, ApiHelper, ArrayHelper, DateHelper, Locale, PersonAvatar } from "@churchapps/apphelper";
 import { Table, TableBody, TableRow, TableCell, Typography, Stack, Box, Checkbox } from "@mui/material";
 import { AppIconButton } from "../../components/ui/AppIconButton";
@@ -10,7 +10,9 @@ import { EmptyState, Pill, SortableTableHead, StatusChip, Surface, type Sortable
 import { useCampuses } from "../../hooks/useCampuses";
 import { useConfirmDelete } from "../../hooks";
 import { formatFieldValue } from "../../helpers/PersonFieldHelper";
+import type { PersonFieldInterface, PersonFieldValueInterface, WithId } from "../../helpers/Interfaces";
 import { Delete as DeleteIcon, Email as EmailIcon, Phone as PhoneIcon } from "@mui/icons-material";
+import { CustomCell, ROW_ACTIONS_COLUMN, type TableCustomization } from "../../customizations";
 
 interface Props {
   people: PersonInterface[];
@@ -24,6 +26,8 @@ interface Props {
   toggleAllVisiblePeople?: () => void;
   currentPersonId?: string;
   showCreatePerson?: boolean;
+  /** people.directory customization (from PeoplePage). Built-in columns still follow selectedColumns. */
+  tableCustomization?: TableCustomization<PersonInterface>;
 }
 
 // The chosen sort is kept across refreshes, like the view and the selected columns.
@@ -36,8 +40,13 @@ const loadStoredSort = (): { key: string; asc: boolean } | null => {
   } catch { return null; }
 };
 
-const compareValues = (a: any, b: any): number => {
-  if (typeof a?.getTime === "function" && typeof b?.getTime === "function") return a.getTime() - b.getTime();
+// A form question column, or a custom person field column ("personField_" + field id).
+type OptionalColumn = WithId<QuestionInterface> & { personField?: PersonFieldInterface };
+
+const hasGetTime = (v: unknown): v is { getTime: () => number } => typeof (v as { getTime?: unknown } | null | undefined)?.getTime === "function";
+
+const compareValues = (a: unknown, b: unknown): number => {
+  if (hasGetTime(a) && hasGetTime(b)) return a.getTime() - b.getTime();
   const numA = Number(a);
   const numB = Number(b);
   if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
@@ -47,11 +56,23 @@ const compareValues = (a: any, b: any): number => {
 const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
   const { people, columns, selectedColumns } = props;
   const navigate = useNavigate();
+  // A church's people.directory customization: manifest columns placed among the built-ins (which keep
+  // following the column picker), relabels, hidden built-ins and row actions. Inactive → the original table.
+  const tc = props.tableCustomization?.active ? props.tableCustomization : undefined;
+  const manifestColumns = useMemo(() => (tc ? tc.columns.filter((c) => !c.builtIn || (selectedColumns.includes(c.id) && columns.some((k) => k.key === c.id))) : []), [tc, selectedColumns, columns]);
 
   const [sortDirection, setSortDirection] = useState<boolean | null>(() => loadStoredSort()?.asc ?? null);
   const [currentSortedCol, setCurrentSortedCol] = useState<string>(() => loadStoredSort()?.key ?? "");
-  const [optionalColumns, setOptionalColumns] = React.useState<any[]>([]);
-  const [formSubmissions, setFormSubmissions] = React.useState<any[]>([]);
+  // The church's default sort (it loads with the customizations) applies until the user picks a sort of their own.
+  const defaultSortColumn = tc?.defaultSort?.column || "";
+  const defaultSortAsc = tc?.defaultSort?.direction !== "desc";
+  useEffect(() => {
+    if (!defaultSortColumn || loadStoredSort()) return;
+    setCurrentSortedCol(defaultSortColumn);
+    setSortDirection(defaultSortAsc);
+  }, [defaultSortColumn, defaultSortAsc]);
+  const [optionalColumns, setOptionalColumns] = React.useState<OptionalColumn[]>([]);
+  const [formSubmissions, setFormSubmissions] = React.useState<FormSubmissionInterface[]>([]);
   // Custom person field values by fieldId, then personId.
   const [personFieldValues, setPersonFieldValues] = React.useState<Record<string, Record<string, string>>>({});
   const { confirm, ConfirmDialogElement } = useConfirmDelete();
@@ -93,7 +114,7 @@ const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
       if (questionId.startsWith("personField_")) return personFieldValues[questionId.substring(12)]?.[personId] || "";
       for (const fs of formSubmissions) {
         if (fs.contentId === personId) {
-          const answer = ArrayHelper.getOne(fs.answers, "questionId", questionId);
+          const answer = ArrayHelper.getOne(fs.answers || [], "questionId", questionId);
           if (answer) return answer.value || "";
         }
       }
@@ -191,14 +212,17 @@ const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
           );
           break;
         case "gender": result = <>{p.gender}</>; break;
+        case "grade": result = <>{p.grade}</>; break;
+        case "school": result = <>{p.school}</>; break;
         case "membershipStatus":
           result = <StatusChip status={p.membershipStatus || "Unknown"} />;
           break;
+        case "donorNumber": result = <>{p.donorNumber}</>; break;
         case "maritalStatus": result = <>{p.maritalStatus}</>; break;
         case "campus": result = <>{p.campusId ? (campusMap[p.campusId] || "") : ""}</>; break;
         case "anniversary": result = <>{p.anniversary == null ? "" : B1AdminPersonHelper.getDateStringFromDate(new Date(p.anniversary))}</>; break;
         case "nametagNotes": result = <>{p.nametagNotes}</>; break;
-        case "dateAdded": result = <>{(p as any).dateAdded ? DateHelper.prettyDate(new Date((p as any).dateAdded)) : ""}</>; break;
+        case "dateAdded": result = <>{p.dateAdded ? DateHelper.prettyDate(new Date(p.dateAdded)) : ""}</>; break;
         case "deleteOption":
           result = (
             <AppIconButton
@@ -224,13 +248,17 @@ const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
   const getColumns = useCallback(
     (p: PersonInterface) => {
       const result: JSX.Element[] = [];
-      columns.forEach((c) => {
-        if (selectedColumns.indexOf(c.key) > -1) {
-          if (c.key === "deleteOption") result.push(<TableCell key={c.key} align="right" className="rowActions">{getColumn(p, c.key)}</TableCell>);
-          else if (c.key === "age") result.push(<TableCell key={c.key} align="right">{getColumn(p, c.key)}</TableCell>);
-          else result.push(<TableCell key={c.key}>{getColumn(p, c.key)}</TableCell>);
-        }
-      });
+      const builtInCell = (key: string) => {
+        if (key === "deleteOption") return <TableCell key={key} align="right" className="rowActions">{getColumn(p, key)}</TableCell>;
+        if (key === "age") return <TableCell key={key} align="right">{getColumn(p, key)}</TableCell>;
+        return <TableCell key={key}>{getColumn(p, key)}</TableCell>;
+      };
+      if (tc) manifestColumns.forEach((c) => result.push(c.builtIn ? builtInCell(c.id) : <CustomCell key={c.id} tc={tc} row={p} col={c} />));
+      else {
+        columns.forEach((c) => {
+          if (selectedColumns.indexOf(c.key) > -1) result.push(builtInCell(c.key));
+        });
+      }
       if (optionalColumns.length > 0) {
         optionalColumns.forEach((c) => {
           if (selectedColumns.indexOf(c.id) > -1) {
@@ -238,24 +266,25 @@ const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
           }
         });
       }
+      if (tc && tc.rowActions.length > 0) result.push(<TableCell key={ROW_ACTIONS_COLUMN} align="right">{tc.renderRowActions(p)}</TableCell>);
       return result;
     },
-    [columns, selectedColumns, optionalColumns, getColumn]
+    [columns, selectedColumns, optionalColumns, getColumn, tc, manifestColumns]
   );
 
   useEffect(() => {
-    ApiHelper.get("/forms?contentType=person", "MembershipApi").then((data: any) => {
+    ApiHelper.get("/forms?contentType=person", "MembershipApi").then((data: FormInterface[]) => {
       if (data.length > 0) {
-        const personForms = data.filter((f: any) => f.contentType === "person");
+        const personForms = data.filter((f) => f.contentType === "person");
         if (personForms.length > 0) {
-          personForms.forEach((f: any) => {
-            ApiHelper.get("/questions?formId=" + f.id, "MembershipApi").then((q: any) => setOptionalColumns((prevState) => [...prevState, ...q]));
+          personForms.forEach((f) => {
+            ApiHelper.get("/questions?formId=" + f.id, "MembershipApi").then((q: WithId<QuestionInterface>[]) => setOptionalColumns((prevState) => [...prevState, ...q]));
           });
         }
       }
     });
     ApiHelper.get("/personfields", "MembershipApi")
-      .then((fields: any) => setOptionalColumns((prevState) => [...prevState, ...(fields || []).map((f: any) => ({ id: "personField_" + f.id, title: f.name, personField: f }))]))
+      .then((fields: PersonFieldInterface[] | null) => setOptionalColumns((prevState) => [...prevState, ...(fields || []).map((f) => ({ id: "personField_" + f.id, title: f.name, personField: f }))]))
       .catch(() => { });
   }, []);
 
@@ -264,7 +293,7 @@ const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
     optionalColumns.forEach((c) => {
       if (selectedColumns.indexOf(c.id) === -1 || !c.formId || loadedSubmissionFormIds.current.has(c.formId)) return;
       loadedSubmissionFormIds.current.add(c.formId);
-      ApiHelper.get(`/formsubmissions/formId/${c.formId}/?include=questions,answers`, "MembershipApi").then((fs: any) => setFormSubmissions((prevState) => [...prevState, ...(fs || [])]));
+      ApiHelper.get(`/formsubmissions/formId/${c.formId}/?include=questions,answers`, "MembershipApi").then((fs: FormSubmissionInterface[] | null) => setFormSubmissions((prevState) => [...prevState, ...(fs || [])]));
     });
   }, [optionalColumns, selectedColumns]);
 
@@ -274,26 +303,30 @@ const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
       const fieldId = c.personField?.id;
       if (!fieldId || selectedColumns.indexOf(c.id) === -1 || loadedPersonFieldIds.current.has(fieldId)) return;
       loadedPersonFieldIds.current.add(fieldId);
-      ApiHelper.get("/personfieldvalues/field/" + fieldId, "MembershipApi").then((values: any) => {
+      ApiHelper.get("/personfieldvalues/field/" + fieldId, "MembershipApi").then((values: PersonFieldValueInterface[] | null) => {
         const byPerson: Record<string, string> = {};
-        (values || []).forEach((v: any) => { if (v.personId) byPerson[v.personId] = v.value || ""; });
+        (values || []).forEach((v) => { if (v.personId) byPerson[v.personId] = v.value || ""; });
         setPersonFieldValues((prevState) => ({ ...prevState, [fieldId]: byPerson }));
       }).catch(() => { });
     });
   }, [optionalColumns, selectedColumns]);
 
   // Sort value as shown in the cell: Phone shows the first of mobile/home/work and Campus shows the name.
-  const getSortValue = useCallback((p: any, key: string): any => {
-    if (optionalColumns.some((c) => c.id === key)) return getAnswerValue(p.id, key);
+  const getSortValue = useCallback((p: PersonInterface, key: string): unknown => {
+    const manifestColumn = tc?.customColumns.find((c) => c.id === key);
+    if (manifestColumn && tc) return tc.getSortValue(p, manifestColumn);
+    if (optionalColumns.some((c) => c.id === key)) return getAnswerValue(p.id as string, key);
     if (key === "phone") return p.contactInfo?.mobilePhone || p.contactInfo?.homePhone || p.contactInfo?.workPhone || "";
     if (key === "campus") return p.campusId ? (campusMap[p.campusId] || "") : "";
-    if (key === "displayName") return p.name?.display || p.displayName || "";
+    if (key === "displayName") return p.name?.display || (p as PersonInterface & { displayName?: string }).displayName || "";
     // Birthday (no year) sorts by month and day; the year is padded out.
-    if (key === "birthDay") return p.birthDate ? new Date(2000, p.birthDate.getMonth(), p.birthDate.getDate()) : null;
-    return p[key];
-  }, [optionalColumns, getAnswerValue, campusMap]);
+    // Search results come through getExpandedPersonObject, which turns birthDate into a Date.
+    const birthDate = p.birthDate as string | Date | undefined;
+    if (key === "birthDay") return birthDate ? new Date(2000, (birthDate as Date).getMonth(), (birthDate as Date).getDate()) : null;
+    return p[key as keyof PersonInterface];
+  }, [optionalColumns, getAnswerValue, campusMap, tc]);
 
-  const sortPeople = useCallback((list: PersonInterface[], key: string, asc: boolean) => [...list].sort((a: any, b: any) => {
+  const sortPeople = useCallback((list: PersonInterface[], key: string, asc: boolean) => [...list].sort((a, b) => {
     const valA = getSortValue(a, key);
     const valB = getSortValue(b, key);
     // Blanks always go last, whichever way the column is sorted.
@@ -353,22 +386,32 @@ const PeopleSearchResults = memo(function PeopleSearchResults(props: Props) {
 
   const headColumns = useMemo<SortableColumn[]>(() => {
     const result: SortableColumn[] = [];
-    columns.forEach((c) => {
-      if (selectedColumns.indexOf(c.key) > -1) {
-        result.push({
-          key: c.key,
-          label: c.key === "deleteOption" ? "" : c.shortName,
-          sortable: c.key !== "photo" && c.key !== "deleteOption",
-          minWidth: c.key === "photo" ? 88 : 160,
-          align: c.key === "deleteOption" || c.key === "age" ? "right" : undefined
-        });
-      }
+    const builtInHeader = (key: string, shortName: string): SortableColumn => ({
+      key,
+      label: key === "deleteOption" ? "" : shortName,
+      sortable: key !== "photo" && key !== "deleteOption",
+      minWidth: key === "photo" ? 88 : 160,
+      align: key === "deleteOption" || key === "age" ? "right" : undefined
     });
+    if (tc) {
+      manifestColumns.forEach((c) => {
+        if (!c.builtIn) result.push({ key: c.id, label: c.label, sortable: c.sortable !== false, minWidth: c.width ?? 160, align: c.align });
+        else {
+          const native = columns.find((k) => k.key === c.id);
+          result.push(builtInHeader(c.id, tc.relabeledIds.has(c.id) ? c.label : native?.shortName || c.label));
+        }
+      });
+    } else {
+      columns.forEach((c) => {
+        if (selectedColumns.indexOf(c.key) > -1) result.push(builtInHeader(c.key, c.shortName));
+      });
+    }
     optionalColumns.forEach((c) => {
       if (selectedColumns.indexOf(c.id) > -1) result.push({ key: c.id, label: c.title, sortable: true, minWidth: 160 });
     });
+    if (tc && tc.rowActions.length > 0) result.push({ key: ROW_ACTIONS_COLUMN, label: "", sortable: false, align: "right" });
     return result;
-  }, [columns, selectedColumns, optionalColumns]);
+  }, [columns, selectedColumns, optionalColumns, tc, manifestColumns]);
 
   // A fresh list (after a refresh or a new search) comes back in the default order, so re-apply the
   // remembered sort. Sorting is stable, so once the list is in order this hands nothing up.

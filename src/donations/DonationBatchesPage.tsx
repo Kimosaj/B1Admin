@@ -13,17 +13,19 @@ import { PermissionDenied } from "../components/PermissionDenied";
 import { Lede } from "./components/GivingParts";
 import { type BatchWithStatus, canChangeBatch, canEditDonations, canEnterDonations, canSeeBatches, enterDonationsPermission, isBatchClosed } from "./batchAccess";
 import { usesStripeGateway } from "./stripeGateway";
+import { CustomCell, ROW_ACTIONS_COLUMN, TableColumnsButton, toSortableColumns, useTableCustomization, exportHeadersWithCustom } from "../customizations";
 
 type BatchRow = BatchWithStatus & { isConverted?: boolean };
 type BatchStatusFilter = "all" | "open" | "closed";
 
 const batchComparators = { batchDate: (a: DonationBatchInterface, b: DonationBatchInterface) => new Date(a.batchDate || 0).getTime() - new Date(b.batchDate || 0).getTime() };
+const getBatchId = (b: BatchRow) => b.id;
 
 export const DonationBatchesPage = () => {
   const [editBatchId, setEditBatchId] = React.useState("notset");
   const [currency, setCurrency] = React.useState<string>("usd");
   const [year, setYear] = React.useState<number | null>(null);
-  const [status, setStatus] = React.useState<BatchStatusFilter>("all");
+  const [status, setStatus] = React.useState<BatchStatusFilter>("open");
   const [eventsOpen, setEventsOpen] = React.useState(false);
 
   // Each batch's totalAmount arrives already converted into the church currency by the Api, so they can be added up.
@@ -34,7 +36,30 @@ export const DonationBatchesPage = () => {
   const eventLogs = useQuery<{ resolved?: boolean }[]>({ queryKey: ["/eventLog/type/failed", "GivingApi"], placeholderData: [] });
   const gateways = useQuery<{ provider?: string }[]>({ queryKey: ["/gateways", "GivingApi"], placeholderData: [], enabled: canEditDonations() });
 
-  const { sorted: sortedBatches, sortBy, sortDirection, handleSort } = useSortableData<BatchRow>(batches.data || [], "", "asc", batchComparators);
+  const nativeColumns = {
+    name: { key: "name", label: Locale.label("common.name"), sortable: true },
+    batchDate: { key: "batchDate", label: Locale.label("donations.donationsPage.date"), sortable: true },
+    donationCount: { key: "donationCount", label: Locale.label("donations.donationsPage.don"), align: "right" as const },
+    totalAmount: { key: "totalAmount", label: Locale.label("donations.donationsPage.total"), align: "right" as const },
+    status: { key: "status", label: Locale.label("donations.donationBatchesPage.status", "Status") },
+    edit: { key: "edit", label: "", align: "right" as const }
+  };
+  const tc = useTableCustomization<BatchRow>({
+    tableId: "donations.batches",
+    builtInColumns: [
+      { id: "name", label: nativeColumns.name.label, sortable: true },
+      { id: "batchDate", label: nativeColumns.batchDate.label, sortable: true },
+      { id: "donationCount", label: nativeColumns.donationCount.label },
+      { id: "totalAmount", label: nativeColumns.totalAmount.label },
+      { id: "status", label: nativeColumns.status.label },
+      { id: "edit", label: "" }
+    ],
+    rows: batches.data || [],
+    getRowId: getBatchId
+  });
+  const comparators = React.useMemo(() => (tc.active ? { ...batchComparators, ...tc.comparators } : batchComparators), [tc.active, tc.comparators]);
+
+  const { sorted: sortedBatches, sortBy, sortDirection, handleSort } = useSortableData<BatchRow>(batches.data || [], tc.defaultSort?.column || "", tc.defaultSort?.direction || "asc", comparators);
 
   const refetchBatches = batches.refetch;
   const openBatch = (id: string) => {
@@ -80,35 +105,51 @@ export const DonationBatchesPage = () => {
 
   const getRows = () => {
     if (yearBatches.length === 0) {
+      // The page opens on Open, so a church that closed every batch is told where they went.
+      const emptyTitle = status === "open" && inYear.length > 0
+        ? Locale.label("donations.donationBatchesPage.noOpenBatches", "No open batches. Choose All to see closed batches.")
+        : Locale.label("donations.donationsPage.noBatch");
       return (
         <TableRow key="0">
-          <EmptyState variant="table" colSpan={6} icon={<DonationIcon />} title={Locale.label("donations.donationsPage.noBatch")} />
+          <EmptyState variant="table" colSpan={tc.active ? tc.columns.length + (tc.rowActions.length ? 1 : 0) : 6} icon={<DonationIcon />} title={emptyTitle} />
         </TableRow>
       );
     }
 
     return yearBatches.map((b, i) => {
       const dateObj = b.batchDate ? new Date(b.batchDate.toString().split("T")[0] + "T00:00:00") : new Date();
-      return (
-        <TableRow key={b.id || i} sx={hoverRowSx}>
-          <TableCell>
+      const builtInCells: Record<string, React.ReactNode> = {
+        name: (
+          <TableCell key="name">
             {canViewBatch
               ? <MuiLink component={Link} to={"/donations/batches/" + b.id} underline="hover" sx={{ fontWeight: 600 }}>{b.name}</MuiLink>
               : <Box component="span" sx={{ fontWeight: 600 }}>{b.name}</Box>}
           </TableCell>
-          <TableCell><Box component="p" sx={{ m: 0 }}>{DateHelper.prettyDate(dateObj)}</Box></TableCell>
-          <TableCell align="right" sx={numericCellSx}>{b.donationCount}</TableCell>
-          <TableCell align="right" sx={numericCellSx}>
+        ),
+        batchDate: <TableCell key="batchDate"><Box component="p" sx={{ m: 0 }}>{DateHelper.prettyDate(dateObj)}</Box></TableCell>,
+        donationCount: <TableCell key="donationCount" align="right" sx={numericCellSx}>{b.donationCount}</TableCell>,
+        totalAmount: (
+          <TableCell key="totalAmount" align="right" sx={numericCellSx}>
             <Box component="span" data-testid="batch-row-total" sx={{ fontWeight: 600 }}>{CurrencyHelper.formatCurrencyWithLocale(b.totalAmount || 0, currency)}</Box>
           </TableCell>
-          <TableCell data-testid="batch-row-status">
+        ),
+        status: (
+          <TableCell key="status" data-testid="batch-row-status">
             {isBatchClosed(b)
               ? <StatusBadge tone="neutral" variant="dot">{Locale.label("donations.donationBatchPage.closed", "Closed")}</StatusBadge>
               : <StatusBadge tone="success" variant="dot">{Locale.label("donations.donationBatchPage.open", "Open")}</StatusBadge>}
           </TableCell>
-          <TableCell align="right">
+        ),
+        edit: (
+          <TableCell key="edit" align="right">
             {canChangeBatch(b) && <TextAction small data-cy={`edit-${i}`} onClick={() => openBatch(b.id || "")}>{Locale.label("common.edit")}</TextAction>}
           </TableCell>
+        )
+      };
+      return (
+        <TableRow key={b.id || i} sx={hoverRowSx}>
+          {tc.columns.map((c) => (c.builtIn ? builtInCells[c.id] ?? <TableCell key={c.id} /> : <CustomCell key={c.id} tc={tc} row={b} col={c} />))}
+          {tc.rowActions.length > 0 && <TableCell key={ROW_ACTIONS_COLUMN} align="right">{tc.renderRowActions(b)}</TableCell>}
         </TableRow>
       );
     });
@@ -130,7 +171,9 @@ export const DonationBatchesPage = () => {
           </HeaderTextButton>
         )}
         {(batches.data?.length || 0) > 0 && <HeaderTextButton startIcon={<PrintIcon />} component={Link} to={printLink} data-testid="print-batches-button">{Locale.label("common.print")}</HeaderTextButton>}
-        {yearBatches.length > 0 && <ExportButton data={yearBatches} filename="donationbatches.csv" text={Locale.label("donations.donationBatchesPage.export")} />}
+        {yearBatches.length > 0 && (tc.active
+          ? <ExportButton data={tc.getExportData(yearBatches)} customHeaders={exportHeadersWithCustom(yearBatches, tc.getExportHeaders())} filename="donationbatches.csv" text={Locale.label("donations.donationBatchesPage.export")} />
+          : <ExportButton data={yearBatches} filename="donationbatches.csv" text={Locale.label("donations.donationBatchesPage.export")} />)}
         {canAdd && <HeaderPrimaryButton startIcon={<AddIcon />} onClick={() => openBatch("")} data-testid="add-batch-button">{Locale.label("donations.donationBatchesPage.addBatch")}</HeaderPrimaryButton>}
       </PageHeader>
 
@@ -153,7 +196,7 @@ export const DonationBatchesPage = () => {
               />
             </Stack>
             {!batches.isLoading && (
-              <ResultsBar>
+              <ResultsBar end={tc.active ? <TableColumnsButton tableId="donations.batches" columns={tc.pickerColumns} isColumnVisible={tc.isColumnVisible} setColumnVisible={tc.setColumnVisible} resetToChurchDefault={tc.resetToChurchDefault} hasUserOverrides={tc.hasUserOverrides} lockedIds={["name"]} /> : undefined}>
                 <Lede data-testid="batches-lede">{lede}</Lede>
               </ResultsBar>
             )}
@@ -163,14 +206,7 @@ export const DonationBatchesPage = () => {
                 <Table sx={{ minWidth: 650 }}>
                   {yearBatches.length > 0 && (
                     <SortableTableHead
-                      columns={[
-                        { key: "name", label: Locale.label("common.name"), sortable: true },
-                        { key: "batchDate", label: Locale.label("donations.donationsPage.date"), sortable: true },
-                        { key: "donationCount", label: Locale.label("donations.donationsPage.don"), align: "right" },
-                        { key: "totalAmount", label: Locale.label("donations.donationsPage.total"), align: "right" },
-                        { key: "status", label: Locale.label("donations.donationBatchesPage.status", "Status") },
-                        { key: "edit", label: "", align: "right" }
-                      ]}
+                      columns={tc.active ? toSortableColumns(tc, nativeColumns) : [nativeColumns.name, nativeColumns.batchDate, nativeColumns.donationCount, nativeColumns.totalAmount, nativeColumns.status, nativeColumns.edit]}
                       sortBy={sortBy}
                       sortDirection={sortDirection}
                       onSort={handleSort}

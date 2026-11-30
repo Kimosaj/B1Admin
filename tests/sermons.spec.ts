@@ -1,4 +1,5 @@
 import { test as plainTest, type Page } from "@playwright/test";
+import type { LoginUserChurchInterface } from "@churchapps/helpers";
 import { sermonsTest as test, expect } from "./helpers/test-fixtures";
 import { login } from "./helpers/auth";
 import { navigateToSermons, siblingNav } from "./helpers/navigation";
@@ -608,6 +609,173 @@ test.describe("Sermons Management", () => {
   });
 });
 
+plainTest("bulk deletes selected sermons with and without a playlist and retries failures", async ({ page, request }) => {
+  const api = new URL(process.env.API_BASE || "http://localhost:8084");
+  expect(["localhost", "127.0.0.1", "[::1]"]).toContain(api.hostname);
+  const loginResponse = await request.post(new URL("/membership/users/login", api).href, { data: { email: "demo@b1.church", password: "password" } });
+  await expect(loginResponse).toBeOK();
+  const { userChurches }: { userChurches: LoginUserChurchInterface[] } = await loginResponse.json();
+  const demoChurch = userChurches.find(({ church }) => church.id === "CHU00000001")!;
+  const churchId = demoChurch.church.id;
+  const contentApi = new URL("/content/", api).href;
+  const auth = { headers: { Authorization: "Bearer " + (demoChurch.apis?.find(({ keyName }) => keyName === "ContentApi")?.jwt || demoChurch.jwt) } };
+  const marker = `Bulk Delete ${Date.now()}`;
+  const playlistTitle = `${marker} Series`;
+  const inPlaylist = `${marker} Playlist Sermon`;
+  const standalone = `${marker} Standalone Sermon`;
+  const unchecked = `${marker} Unchecked Sermon`;
+  const permanent = `${marker} Permanent Live URL`;
+  const playlistResponse = await request.post(contentApi + "playlists", { ...auth, data: [{ churchId, title: playlistTitle }] });
+  await expect(playlistResponse).toBeOK();
+  const [{ id: playlistId }]: { id: string }[] = await playlistResponse.json();
+  let sermons: { id: string; title: string }[] = [];
+
+  try {
+    const sermonResponse = await request.post(contentApi + "sermons", {
+      ...auth,
+      data: [
+        { churchId, title: inPlaylist, playlistId, permanentUrl: false },
+        { churchId, title: standalone, permanentUrl: false },
+        { churchId, title: unchecked, playlistId, permanentUrl: false },
+        { churchId, title: permanent, permanentUrl: true }
+      ]
+    });
+    await expect(sermonResponse).toBeOK();
+    sermons = await sermonResponse.json();
+    const playlistSermonId = sermons.find(({ title }) => title === inPlaylist)!.id;
+    const standaloneId = sermons.find(({ title }) => title === standalone)!.id;
+    const deleteRequests: string[] = [];
+    let failStandaloneDelete = true;
+    await page.route(contentApi + "sermons/*", async (route) => {
+      if (route.request().method() !== "DELETE") return route.continue();
+      const id = new URL(route.request().url()).pathname.split("/").pop()!;
+      deleteRequests.push(id);
+      if (id === standaloneId && failStandaloneDelete) return route.fulfill({ status: 403, json: { error: "Test delete failure" } });
+      await route.continue();
+    });
+
+    await login(page);
+    await navigateToSermons(page);
+    const search = page.getByTestId("sermon-search-input");
+    const selectAll = page.getByRole("checkbox", { name: "Select all visible sermons" });
+    const deleteSelected = page.getByRole("button", { name: /^Delete Selected/ });
+    const row = (title: string) => page.getByRole("row").filter({ hasText: title });
+    const dialog = page.getByRole("dialog");
+
+    await search.fill(playlistTitle);
+    await expect(row(inPlaylist)).toBeVisible();
+    await selectAll.check();
+    await expect(deleteSelected).toHaveText("Delete Selected (2)");
+    await search.fill("No Playlist");
+    await expect(deleteSelected).toBeHidden();
+    await expect(row(standalone)).toBeVisible();
+    await expect(row(permanent)).toBeVisible();
+    await expect(row(permanent).getByRole("checkbox")).toHaveCount(0);
+
+    await search.fill(marker);
+    await row(inPlaylist).getByRole("checkbox").check();
+    await row(standalone).getByRole("checkbox").check();
+    await deleteSelected.click();
+    await expect(dialog.getByText("Delete the 2 selected sermons? This cannot be undone.")).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    expect(deleteRequests).toEqual([]);
+    await expect(deleteSelected).toHaveText("Delete Selected (2)");
+
+    await deleteSelected.click();
+    await confirmDelete(page);
+    await expect(page.getByText("Some sermons could not be deleted. Please try again.")).toBeVisible();
+    await expect(row(inPlaylist)).toHaveCount(0);
+    await expect(row(standalone).getByRole("checkbox")).toBeChecked();
+    expect([...deleteRequests].sort()).toEqual([playlistSermonId, standaloneId].sort());
+
+    failStandaloneDelete = false;
+    await deleteSelected.click();
+    await confirmDelete(page);
+    await expect(row(standalone)).toHaveCount(0);
+    expect(deleteRequests.slice(2)).toEqual([standaloneId]);
+
+    await page.reload();
+    await expect(row(unchecked)).toBeVisible();
+    await expect(row(permanent)).toBeVisible();
+    await expect(row(inPlaylist)).toHaveCount(0);
+    await expect(row(standalone)).toHaveCount(0);
+    await expect(page.getByTestId("playlists-panel").getByText(playlistTitle)).toBeVisible();
+  } finally {
+    for (const { id } of sermons) await request.delete(contentApi + "sermons/" + id, auth);
+    await request.delete(contentApi + "playlists/" + playlistId, auth);
+  }
+});
+
+plainTest("moves selected sermons into a playlist and back out with No Playlist", async ({ page, request }) => {
+  const api = new URL(process.env.API_BASE || "http://localhost:8084");
+  expect(["localhost", "127.0.0.1", "[::1]"]).toContain(api.hostname);
+  const loginResponse = await request.post(new URL("/membership/users/login", api).href, { data: { email: "demo@b1.church", password: "password" } });
+  await expect(loginResponse).toBeOK();
+  const { userChurches }: { userChurches: LoginUserChurchInterface[] } = await loginResponse.json();
+  const demoChurch = userChurches.find(({ church }) => church.id === "CHU00000001")!;
+  const churchId = demoChurch.church.id;
+  const contentApi = new URL("/content/", api).href;
+  const auth = { headers: { Authorization: "Bearer " + (demoChurch.apis?.find(({ keyName }) => keyName === "ContentApi")?.jwt || demoChurch.jwt) } };
+  const marker = `Bulk Move ${Date.now()}`;
+  const playlistTitle = `${marker} Series`;
+  const inPlaylist = `${marker} Playlist Sermon`;
+  const standalone = `${marker} Standalone Sermon`;
+  const playlistResponse = await request.post(contentApi + "playlists", { ...auth, data: [{ churchId, title: playlistTitle }] });
+  await expect(playlistResponse).toBeOK();
+  const [{ id: playlistId }]: { id: string }[] = await playlistResponse.json();
+  let sermons: { id: string; title: string }[] = [];
+
+  try {
+    const sermonResponse = await request.post(contentApi + "sermons", {
+      ...auth,
+      data: [
+        { churchId, title: inPlaylist, playlistId, permanentUrl: false, videoType: "youtube", videoData: "abc123", duration: 3600 },
+        { churchId, title: standalone, permanentUrl: false, videoType: "youtube", videoData: "def456", duration: 3600 }
+      ]
+    });
+    await expect(sermonResponse).toBeOK();
+    sermons = await sermonResponse.json();
+
+    await login(page);
+    await navigateToSermons(page);
+    const search = page.getByTestId("sermon-search-input");
+    const moveSelected = page.getByRole("button", { name: /^Move to Playlist/ });
+    const row = (title: string) => page.getByRole("row").filter({ hasText: title });
+
+    await search.fill(marker);
+    await expect(row(standalone)).toContainText("No Playlist");
+    await row(inPlaylist).getByRole("checkbox").check();
+    await row(standalone).getByRole("checkbox").check();
+    await expect(moveSelected).toHaveText("Move to Playlist (2)");
+    await moveSelected.click();
+    await expect(page.getByRole("menuitem", { name: "No Playlist" })).toBeVisible();
+    await page.getByRole("menuitem", { name: playlistTitle }).click();
+    await expect(page.getByText(`Moved 2 sermons to ${playlistTitle}`)).toBeVisible();
+    await expect(row(standalone)).toContainText(playlistTitle);
+    await expect(row(inPlaylist)).toContainText(playlistTitle);
+    await expect(row(standalone).getByRole("checkbox")).not.toBeChecked();
+    await expect(moveSelected).toBeHidden();
+
+    await row(inPlaylist).getByRole("checkbox").check();
+    await row(standalone).getByRole("checkbox").check();
+    await moveSelected.click();
+    await page.getByRole("menuitem", { name: "No Playlist" }).click();
+    await expect(page.getByText("Moved 2 sermons to No Playlist")).toBeVisible();
+    await expect(row(inPlaylist)).toContainText("No Playlist");
+    await expect(row(standalone)).toContainText("No Playlist");
+
+    await page.reload();
+    await search.fill(marker);
+    await expect(row(inPlaylist)).toContainText("No Playlist");
+    await expect(row(standalone)).toContainText("No Playlist");
+    const saved: { id: string; videoData: string }[] = await (await request.get(contentApi + "sermons", auth)).json();
+    expect(saved.find(({ id }) => id === sermons.find(({ title }) => title === inPlaylist)!.id)?.videoData).toBe("abc123");
+  } finally {
+    for (const { id } of sermons) await request.delete(contentApi + "sermons/" + id, auth);
+    await request.delete(contentApi + "playlists/" + playlistId, auth);
+  }
+});
+
 // Without Streaming Services / Edit, every Sermons page explains why instead of rendering blank.
 plainTest.describe("Sermons pages without streaming permission", () => {
   plainTest.use({ storageState: { cookies: [], origins: [] } });
@@ -619,4 +787,87 @@ plainTest.describe("Sermons pages without streaming permission", () => {
       await expect(page.getByText("You don't have permission to view this page.")).toBeVisible({ timeout: 15000 });
     }
   });
+});
+
+plainTest("clicking a playlist name shows only that playlist's sermons, and the chip or a second click shows them all again", async ({ page, request }) => {
+  const api = new URL(process.env.API_BASE || "http://localhost:8084");
+  expect(["localhost", "127.0.0.1", "[::1]"]).toContain(api.hostname);
+  const loginResponse = await request.post(new URL("/membership/users/login", api).href, { data: { email: "demo@b1.church", password: "password" } });
+  await expect(loginResponse).toBeOK();
+  const { userChurches }: { userChurches: LoginUserChurchInterface[] } = await loginResponse.json();
+  const demoChurch = userChurches.find(({ church }) => church.id === "CHU00000001")!;
+  const churchId = demoChurch.church.id;
+  const contentApi = new URL("/content/", api).href;
+  const auth = { headers: { Authorization: "Bearer " + (demoChurch.apis?.find(({ keyName }) => keyName === "ContentApi")?.jwt || demoChurch.jwt) } };
+  const marker = `Playlist Filter ${Date.now()}`;
+  const romans = `${marker} Romans`;
+  const advent = `${marker} Advent`;
+  const playlistResponse = await request.post(contentApi + "playlists", { ...auth, data: [{ churchId, title: romans }, { churchId, title: advent }] });
+  await expect(playlistResponse).toBeOK();
+  const playlists: { id: string; title: string }[] = await playlistResponse.json();
+  const romansId = playlists.find(({ title }) => title === romans)!.id;
+  const adventId = playlists.find(({ title }) => title === advent)!.id;
+  let sermons: { id: string; title: string }[] = [];
+
+  try {
+    const sermonResponse = await request.post(contentApi + "sermons", {
+      ...auth,
+      data: [
+        { churchId, title: `${marker} Romans Week 1`, playlistId: romansId, permanentUrl: false },
+        { churchId, title: `${marker} Romans Week 2`, playlistId: romansId, permanentUrl: false },
+        { churchId, title: `${marker} Advent Week 1`, playlistId: adventId, permanentUrl: false },
+        { churchId, title: `${marker} Standalone`, permanentUrl: false }
+      ]
+    });
+    await expect(sermonResponse).toBeOK();
+    sermons = await sermonResponse.json();
+
+    await login(page);
+    await navigateToSermons(page);
+    const row = (title: string) => page.getByRole("row").filter({ hasText: title });
+    const panel = page.getByTestId("playlists-panel");
+    const chip = page.getByTestId("playlist-filter-chip");
+    const selectAll = page.getByRole("checkbox", { name: "Select all visible sermons" });
+    await expect(row(`${marker} Standalone`)).toBeVisible();
+    const total = Number((await page.getByText(/^\d+ of \d+ sermons$/).textContent())!.split(" of ")[1].split(" ")[0]);
+
+    await panel.getByRole("button", { name: romans, exact: true }).click();
+    await expect(panel.getByRole("button", { name: romans, exact: true })).toHaveAttribute("aria-pressed", "true");
+    await expect(chip).toContainText(romans);
+    await expect(row(`${marker} Romans Week 1`)).toBeVisible();
+    await expect(row(`${marker} Romans Week 2`)).toBeVisible();
+    await expect(row(`${marker} Advent Week 1`)).toHaveCount(0);
+    await expect(row(`${marker} Standalone`)).toHaveCount(0);
+    await expect(page.getByText(new RegExp(`^2 of ${total} sermons$`))).toBeVisible();
+    await selectAll.check();
+    await expect(page.getByRole("button", { name: /^Delete Selected/ })).toHaveText("Delete Selected (2)");
+
+    await panel.getByRole("button", { name: advent, exact: true }).click();
+    await expect(chip).toContainText(advent);
+    await expect(page.getByRole("button", { name: /^Delete Selected/ })).toBeHidden();
+    await expect(row(`${marker} Advent Week 1`)).toBeVisible();
+    await expect(row(`${marker} Romans Week 1`)).toHaveCount(0);
+    await expect(panel.getByRole("button", { name: romans, exact: true })).toHaveAttribute("aria-pressed", "false");
+
+    await chip.click();
+    await expect(chip).toBeHidden();
+    await expect(row(`${marker} Romans Week 1`)).toBeVisible();
+    await expect(row(`${marker} Standalone`)).toBeVisible();
+    await expect(page.getByText(new RegExp(`^${total} of ${total} sermons$`))).toBeVisible();
+
+    await panel.getByRole("button", { name: advent, exact: true }).click();
+    await expect(row(`${marker} Romans Week 1`)).toHaveCount(0);
+    await panel.getByRole("button", { name: advent, exact: true }).click();
+    await expect(chip).toBeHidden();
+    await expect(row(`${marker} Romans Week 1`)).toBeVisible();
+
+    // On a phone the Playlists card comes before the sermon list (#1717).
+    await page.setViewportSize({ width: 390, height: 844 });
+    const panelBox = await panel.boundingBox();
+    const searchBox = await page.getByTestId("sermon-search-input").boundingBox();
+    expect(panelBox!.y).toBeLessThan(searchBox!.y);
+  } finally {
+    for (const { id } of sermons) await request.delete(contentApi + "sermons/" + id, auth);
+    for (const { id } of playlists) await request.delete(contentApi + "playlists/" + id, auth);
+  }
 });

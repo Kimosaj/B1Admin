@@ -1,9 +1,10 @@
 import React from "react";
 import { FormQuestionEdit } from ".";
+import { type ConditionalQuestion, getConditionChoices } from "./FormQuestionEdit";
 import { type FormInterface, type QuestionInterface } from "@churchapps/helpers";
 import { ApiHelper, Permissions, Loading, UserHelper, Locale } from "@churchapps/apphelper";
 import { Icon, Table, TableBody, TableCell, TableRow, TableHead, Box, Typography, Stack, Button } from "@mui/material";
-import { ArrowUpward as ArrowUpwardIcon, ArrowDownward as ArrowDownwardIcon } from "@mui/icons-material";
+import { ArrowUpward as ArrowUpwardIcon, ArrowDownward as ArrowDownwardIcon, ContentCopy as ContentCopyIcon } from "@mui/icons-material";
 import { AppIconButton } from "../../components/ui/AppIconButton";
 import { CardWithHeader, hoverRowSx, tableScrollSx } from "../../components/ui";
 
@@ -13,7 +14,7 @@ interface Props {
 
 export const Form: React.FC<Props> = (props) => {
   const [form, setForm] = React.useState<FormInterface>({} as FormInterface);
-  const [questions, setQuestions] = React.useState<QuestionInterface[] | null>(null);
+  const [questions, setQuestions] = React.useState<ConditionalQuestion[] | null>(null);
   const [editQuestionId, setEditQuestionId] = React.useState("notset");
   const sortQueue = React.useRef<Promise<unknown>>(Promise.resolve());
   const questionList = questions || []; // Hoisted to avoid guard reads on closure deps while questions is undefined
@@ -23,10 +24,10 @@ export const Form: React.FC<Props> = (props) => {
     setEditQuestionId("notset");
   };
   const loadData = () => {
-    ApiHelper.get("/forms/" + props.id, "MembershipApi").then((data: any) => setForm(data));
+    ApiHelper.get("/forms/" + props.id, "MembershipApi").then((data: FormInterface) => setForm(data));
     loadQuestions();
   };
-  const loadQuestions = () => ApiHelper.get("/questions?formId=" + props.id, "MembershipApi").then((data: any) => setQuestions(data));
+  const loadQuestions = () => ApiHelper.get("/questions?formId=" + props.id, "MembershipApi").then((data: QuestionInterface[]) => setQuestions(data));
   const sendSort = (questionId: string, direction: "up" | "down") => {
     sortQueue.current = sortQueue.current.then(() => ApiHelper.get("/questions/sort/" + questionId + "/" + direction, "MembershipApi")).catch(() => loadQuestions());
   };
@@ -58,6 +59,28 @@ export const Form: React.FC<Props> = (props) => {
     tmpQuestions.splice(idx + 1, 0, question);
     setQuestions(tmpQuestions);
     sendSort(question.id || "", "down");
+  };
+  const getConditionText = (q: ConditionalQuestion) => {
+    const trigger = questionList.find((t) => t.id === q.showIf?.questionId);
+    if (!trigger) return null;
+    const answer = q.showIf?.value ? getConditionChoices(trigger).find((c) => c.value === q.showIf?.value)?.text || q.showIf.value : "";
+    const text = answer
+      ? Locale.label("forms.form.shownIfAnswer").replace("{question}", trigger.title || "").replace("{answer}", answer)
+      : Locale.label("forms.form.shownIfAnswered").replace("{question}", trigger.title || "");
+    return <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>{text}</Typography>;
+  };
+  // The Api appends new questions, so move the copy up until it sits right under the original.
+  const duplicate = async (idx: number) => {
+    const { id: _id, ...source } = questionList[idx] as QuestionInterface & { sort?: string };
+    delete source.sort;
+    const title = Locale.label("forms.form.copyTitle").replace("{}", source.title || "").substring(0, 255);
+    const saved: QuestionInterface[] = await ApiHelper.post("/questions/", [{ ...source, title }], "MembershipApi");
+    const copyId = saved?.[0]?.id;
+    if (!copyId) return loadQuestions();
+    for (let i = questionList.length; i > idx + 1; i--) sendSort(copyId, "up");
+    await sortQueue.current;
+    await loadQuestions();
+    setEditQuestionId(copyId);
   };
   const getRows = () => {
     const rows: JSX.Element[] = [];
@@ -99,12 +122,14 @@ export const Form: React.FC<Props> = (props) => {
               sx={{ background: "none", border: 0, p: 0, color: "primary.main", cursor: "pointer", fontWeight: 600, font: "inherit", textAlign: "left" }}>
               {questionList[i].title}
             </Box>
+            {getConditionText(questionList[i])}
           </TableCell>
           <TableCell>
             <Typography variant="body2">{questionList[i].fieldType}</Typography>
           </TableCell>
           <TableCell className="rowActions">
             <Stack direction="row" spacing={0.5} alignItems="center">
+              <AppIconButton label={Locale.label("forms.form.duplicateAria")} icon={<ContentCopyIcon />} onClick={() => duplicate(i)} data-testid="question-duplicate-button" sx={{ p: 0.5 }} />
               {upArrow}
               {downArrow}
             </Stack>
@@ -134,7 +159,7 @@ export const Form: React.FC<Props> = (props) => {
   };
   const getSidebarModules = () => {
     const result = [];
-    if (editQuestionId !== "notset") result.push(<FormQuestionEdit key="form-questions" questionId={editQuestionId} updatedFunction={questionUpdated} formId={form.id || ""} />);
+    if (editQuestionId !== "notset") result.push(<FormQuestionEdit key="form-questions" questionId={editQuestionId} questions={questionList} updatedFunction={questionUpdated} formId={form.id || ""} />);
     return result;
   };
 

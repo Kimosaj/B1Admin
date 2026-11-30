@@ -5,23 +5,33 @@ import { ArrayHelper } from "@churchapps/apphelper";
 import { DateHelper } from "@churchapps/apphelper";
 import { ImageEditor } from "@churchapps/apphelper";
 import type { SermonInterface, PlaylistInterface } from "@churchapps/helpers";
-import { Alert, Box, Button, Grid, IconButton, Menu, MenuItem, Snackbar, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
-import { Add as AddIcon, CalendarMonth as CalendarIcon, CloudUpload as CloudUploadIcon, ContentCopy as ContentCopyIcon, LiveTv as LiveTvIcon, PlaylistPlay as PlaylistIcon, ArrowDropDown as ArrowDropDownIcon, VideoLibrary as VideoLibraryIcon } from "@mui/icons-material";
+import { Alert, Box, Button, ButtonBase, Checkbox, Grid, IconButton, Menu, MenuItem, Snackbar, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
+import { Add as AddIcon, CalendarMonth as CalendarIcon, CloudUpload as CloudUploadIcon, ContentCopy as ContentCopyIcon, DeleteOutline as DeleteIcon, LiveTv as LiveTvIcon, PlaylistPlay as PlaylistIcon, ArrowDropDown as ArrowDropDownIcon, Close as CloseIcon, VideoLibrary as VideoLibraryIcon } from "@mui/icons-material";
 import React from "react";
 import { useNavigate } from "react-router-dom";
 import { SermonEdit } from "./SermonEdit";
 import { PlaylistEdit } from "./PlaylistEdit";
-import { CountChip, HeaderPrimaryButton, ResultsBar, SearchField, Surface, TextAction, tableScrollSx } from "../../components/ui";
+import { CountChip, FilterChip, HeaderPrimaryButton, ResultsBar, SearchField, Surface, TextAction, tableScrollSx } from "../../components/ui";
 import { hoverRowSx } from "../../components/ui/tableStyles";
+import { useConfirmDelete } from "../../hooks";
 import { SermonChrome } from "./SermonChrome";
 
 export const Sermons = () => {
   const [sermons, setSermons] = React.useState<SermonInterface[]>([]);
-  const [filteredSermons, setFilteredSermons] = React.useState<SermonInterface[]>([]);
   const [playlists, setPlaylists] = React.useState<PlaylistInterface[]>([]);
   const [currentSermon, setCurrentSermon] = React.useState<SermonInterface | null>(null);
   const [isLoading, setIsLoading] = React.useState(true);
+  const latestSermonRequest = React.useRef<Promise<SermonInterface[]> | null>(null);
   const [searchTerm, setSearchTerm] = React.useState("");
+  const [playlistFilterId, setPlaylistFilterId] = React.useState<string | null>(null);
+  const [selectedSermonIds, setSelectedSermonIds] = React.useState<Set<string>>(new Set());
+  const [isDeleting, setIsDeleting] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState(false);
+  const [isMoving, setIsMoving] = React.useState(false);
+  const [moveAnchor, setMoveAnchor] = React.useState<null | HTMLElement>(null);
+  const [moveError, setMoveError] = React.useState(false);
+  const [moveSnackbar, setMoveSnackbar] = React.useState<string | null>(null);
+  const { confirm, ConfirmDialogElement } = useConfirmDelete();
   const [anchorEl, setAnchorEl] = React.useState<null | HTMLElement>(null);
   const navigate = useNavigate();
 
@@ -73,6 +83,7 @@ export const Sermons = () => {
         startIcon={<AddIcon />}
         endIcon={<ArrowDropDownIcon />}
         onClick={handleMenuClick}
+        disabled={isDeleting}
         data-testid="add-sermon-button"
       >
         {Locale.label("sermons.addSermon")}
@@ -112,30 +123,40 @@ export const Sermons = () => {
     </>
   );
 
-  const loadData = () => {
-    ApiHelper.get("/playlists", "ContentApi").then((data: any) => { setPlaylists(data); });
-    ApiHelper.get("/sermons", "ContentApi").then((data: any) => {
+  const loadSermons = async () => {
+    const request: Promise<SermonInterface[]> = ApiHelper.get("/sermons", "ContentApi");
+    latestSermonRequest.current = request;
+    const data = await request;
+    if (latestSermonRequest.current === request) {
       setSermons(data);
-      setFilteredSermons(filterSermons(data, searchTerm));
       setIsLoading(false);
-    });
+    }
   };
 
-  const filterSermons = (list: any[], value: string) => {
-    if (value === "") return list;
-    return list.filter((sermon: any) => {
-      const playlistTitle = getPlaylistTitle(sermon.playlistId) || "";
-      return (
-        (sermon.title || "").toLowerCase().includes(value.toLowerCase())
-        || playlistTitle.toLowerCase().includes(value.toLowerCase())
-      );
+  const loadData = () => {
+    ApiHelper.get("/playlists", "ContentApi").then((data: PlaylistInterface[]) => {
+      setPlaylists(data);
+      // A deleted playlist can't stay the filter.
+      setPlaylistFilterId((current) => (current && data.some((p) => p.id === current) ? current : null));
     });
+    void loadSermons();
   };
 
   const handleSearch = (value: string) => {
     setSearchTerm(value);
-    setFilteredSermons(filterSermons(sermons, value));
+    setSelectedSermonIds(new Set());
+    setDeleteError(false);
   };
+
+  const setPlaylistFilter = (id: string | null) => {
+    setPlaylistFilterId(id);
+    setSelectedSermonIds(new Set());
+    setDeleteError(false);
+  };
+
+  const togglePlaylistFilter = (id: string) => setPlaylistFilter(playlistFilterId === id ? null : id);
+
+  const clearPlaylistFilter = () => setPlaylistFilter(null);
 
   const handleAdd = (permanentUrl: boolean) => {
     const v: SermonInterface = { churchId: UserHelper.currentUserChurch.church.id, duration: 5400, videoType: "youtube", videoData: "", title: Locale.label("sermons.sermonEdit.newSermon"), permanentUrl };
@@ -149,13 +170,76 @@ export const Sermons = () => {
     loadData();
   };
 
-  const getPlaylistTitle = (playlistId: string) => {
+  const getPlaylistTitle = (playlistId: string | undefined) => {
     let result = "";
     if (playlists) {
       const p: PlaylistInterface = ArrayHelper.getOne(playlists, "id", playlistId);
       if (p) result = p.title || "";
     }
     return result;
+  };
+
+  const searchText = searchTerm.toLowerCase();
+  const scopedSermons = playlistFilterId ? sermons.filter((sermon) => (sermon.playlistId || "") === playlistFilterId) : sermons;
+  const filteredSermons = searchText ? scopedSermons.filter((sermon) => {
+    const playlistTitle = getPlaylistTitle(sermon.playlistId) || Locale.label("sermons.noPlaylist");
+    return (sermon.title || "").toLowerCase().includes(searchText) || playlistTitle.toLowerCase().includes(searchText);
+  }) : scopedSermons;
+  const isFiltered = !!searchTerm || !!playlistFilterId;
+  const selectableIds = filteredSermons.flatMap((sermon) => sermon.id && !sermon.permanentUrl ? [sermon.id] : []);
+  const selectedIds = selectableIds.filter((id) => selectedSermonIds.has(id));
+  const allSelected = selectableIds.length > 0 && selectedIds.length === selectableIds.length;
+  const selectionDisabled = isDeleting || isMoving || currentSermon !== null || currentPlaylist !== null;
+
+  const toggleSelected = (id: string, checked: boolean) => {
+    setSelectedSermonIds((current) => {
+      const next = new Set(current);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  const handleDeleteSelected = async () => {
+    if (selectionDisabled || selectedIds.length === 0) return;
+    const message = selectedIds.length === 1
+      ? Locale.label("sermons.bulkDelete.confirmOne")
+      : Locale.label("sermons.bulkDelete.confirmMany").replace("{count}", String(selectedIds.length));
+    if (!(await confirm(message, { title: Locale.label("sermons.bulkDelete.title") }))) return;
+
+    setIsDeleting(true);
+    setDeleteError(false);
+    try {
+      const results = await Promise.allSettled(selectedIds.map((id) => ApiHelper.delete("/sermons/" + id, "ContentApi")));
+      const deletedIds = new Set(selectedIds.filter((_, index) => results[index].status === "fulfilled"));
+      setSermons((current) => current.filter((sermon) => !sermon.id || !deletedIds.has(sermon.id)));
+      setSelectedSermonIds((current) => new Set([...current].filter((id) => !deletedIds.has(id))));
+      setDeleteError(deletedIds.size !== selectedIds.length);
+      await loadSermons().catch(() => { /* Keep the confirmed deletions reflected if the refresh fails. */ });
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const handleMoveSelected = async (playlistId: string) => {
+    setMoveAnchor(null);
+    if (selectionDisabled || selectedIds.length === 0) return;
+    const targets = sermons.filter((s) => s.id && selectedIds.includes(s.id));
+    const count = targets.length;
+    const playlistTitle = getPlaylistTitle(playlistId) || Locale.label("sermons.noPlaylist");
+    setIsMoving(true);
+    setMoveError(false);
+    try {
+      // SermonRepo.update writes every column, so send the whole sermon with the new playlist.
+      await ApiHelper.post("/sermons", targets.map((s) => ({ ...s, playlistId: playlistId || null })), "ContentApi");
+      setSelectedSermonIds(new Set());
+      setMoveSnackbar(Locale.label("sermons.bulkMove.done").replace("{count}", String(count)).replace("{playlist}", playlistTitle));
+      await loadSermons().catch(() => { /* The save succeeded; the next load catches up. */ });
+    } catch {
+      setMoveError(true);
+    } finally {
+      setIsMoving(false);
+    }
   };
 
   const handlePlaylistUpdated = () => { setCurrentPlaylist(null); loadData(); };
@@ -178,12 +262,25 @@ export const Sermons = () => {
 
   const getRows = () => {
     const rows: React.ReactElement[] = [];
-    filteredSermons.forEach((video: any) => {
+    filteredSermons.forEach((video) => {
+      const id = video.id;
+      const selected = !!id && selectedSermonIds.has(id);
       rows.push(
         <TableRow
-          key={video.id}
+          key={id}
+          selected={selected}
           sx={hoverRowSx}
         >
+          <TableCell padding="checkbox">
+            {id && !video.permanentUrl && (
+              <Checkbox
+                checked={selected}
+                disabled={selectionDisabled}
+                onChange={(_, checked) => toggleSelected(id, checked)}
+                slotProps={{ input: { "aria-label": Locale.label("sermons.bulkDelete.selectOne").replace("{title}", video.title || Locale.label("sermons.sermon")) } }}
+              />
+            )}
+          </TableCell>
           <TableCell>
             <Stack direction="row" spacing={1} alignItems="center">
               <PlaylistIcon sx={{ fontSize: 18, color: "text.secondary" }} />
@@ -206,7 +303,7 @@ export const Sermons = () => {
             </Stack>
           </TableCell>
           <TableCell align="right" className="rowActions">
-            <TextAction small onClick={() => { setCurrentPlaylist(null); setCurrentSermon(video); }} data-testid={`edit-sermon-${video.id}`}>
+            <TextAction small disabled={isDeleting} onClick={() => { setCurrentPlaylist(null); setCurrentSermon(video); }} data-testid={`edit-sermon-${video.id}`}>
               {Locale.label("common.edit")}
             </TextAction>
           </TableCell>
@@ -218,17 +315,17 @@ export const Sermons = () => {
 
   const getEmptyState = () => (
     <TableRow>
-      <TableCell colSpan={4} sx={{ textAlign: "center", py: 8 }}>
+      <TableCell colSpan={5} sx={{ textAlign: "center", py: 8 }}>
         <Stack spacing={2} alignItems="center">
           <LiveTvIcon sx={{ fontSize: 40, color: "text.secondary" }} />
           <Typography variant="h3" color="text.secondary">
-            {searchTerm ? Locale.label("sermons.noSermonsFound") : Locale.label("sermons.noSermonsYet")}
+            {isFiltered ? Locale.label("sermons.noSermonsFound") : Locale.label("sermons.noSermonsYet")}
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            {searchTerm ? Locale.label("sermons.adjustSearchTerms") : Locale.label("sermons.getStarted")}
+            {isFiltered ? Locale.label("sermons.adjustSearchTerms") : Locale.label("sermons.getStarted")}
           </Typography>
-          {!searchTerm && (
-            <TextAction onClick={() => handleAdd(false)} data-testid="add-first-sermon-button">
+          {!isFiltered && (
+            <TextAction disabled={isDeleting} onClick={() => handleAdd(false)} data-testid="add-first-sermon-button">
               {Locale.label("sermons.addFirstSermon")}
             </TextAction>
           )}
@@ -244,8 +341,17 @@ export const Sermons = () => {
         <Table sx={{ minWidth: 650 }}>
           <TableHead>
             <TableRow>
+              <TableCell padding="checkbox">
+                <Checkbox
+                  checked={allSelected}
+                  indeterminate={!allSelected && selectedIds.length > 0}
+                  disabled={selectionDisabled || selectableIds.length === 0}
+                  onChange={(_, checked) => setSelectedSermonIds(new Set(checked ? selectableIds : []))}
+                  slotProps={{ input: { "aria-label": Locale.label("sermons.bulkDelete.selectAll") } }}
+                />
+              </TableCell>
               <TableCell sx={{ width: "25%" }}>{Locale.label("sermons.playlist")}</TableCell>
-              <TableCell sx={{ width: "45%" }}>{Locale.label("sermons.sermon")}</TableCell>
+              <TableCell>{Locale.label("sermons.sermon")}</TableCell>
               <TableCell sx={{ width: "25%" }}>{Locale.label("sermons.publishDate")}</TableCell>
               <TableCell sx={{ width: "5%" }} align="right"></TableCell>
             </TableRow>
@@ -260,7 +366,7 @@ export const Sermons = () => {
 
   const getPlaylistRows = () => {
     const displayed = playlistSearch
-      ? playlists.filter((p: any) =>
+      ? playlists.filter((p) =>
         p.title?.toLowerCase().includes(playlistSearch.toLowerCase())
         || p.description?.toLowerCase().includes(playlistSearch.toLowerCase()))
       : playlists;
@@ -275,7 +381,7 @@ export const Sermons = () => {
                 {playlistSearch ? Locale.label("sermons.playlists.noPlaylistsMatch") : Locale.label("sermons.playlists.noPlaylistsFound")}
               </Typography>
               {!playlistSearch && (
-                <TextAction small onClick={handleAddPlaylist} data-testid="add-first-playlist-button">
+                <TextAction small disabled={isDeleting} onClick={handleAddPlaylist} data-testid="add-first-playlist-button">
                   {Locale.label("sermons.playlists.createFirstPlaylist")}
                 </TextAction>
               )}
@@ -288,15 +394,21 @@ export const Sermons = () => {
     return displayed.map((playlist) => (
       <TableRow
         key={playlist.id}
+        selected={playlist.id === playlistFilterId}
         sx={{ ...hoverRowSx, "&:last-child td": { borderBottom: 0 } }}
       >
         <TableCell>
-          <Typography variant="body2" sx={{ fontWeight: 500 }}>
+          <ButtonBase
+            onClick={() => togglePlaylistFilter(playlist.id || "")}
+            aria-pressed={playlist.id === playlistFilterId}
+            data-testid={`filter-playlist-${playlist.id}`}
+            sx={{ fontSize: 14, fontWeight: 500, color: "primary.main", textAlign: "left", justifyContent: "flex-start", "&:hover": { textDecoration: "underline" } }}
+          >
             {playlist.title}
-          </Typography>
+          </ButtonBase>
         </TableCell>
         <TableCell align="right" className="rowActions">
-          <TextAction small onClick={() => { setCurrentSermon(null); setCurrentPlaylist(playlist); }} data-testid={`edit-playlist-${playlist.id}`}>
+          <TextAction small disabled={isDeleting} onClick={() => { setCurrentSermon(null); setCurrentPlaylist(playlist); }} data-testid={`edit-playlist-${playlist.id}`}>
             {Locale.label("common.edit")}
           </TextAction>
         </TableCell>
@@ -331,15 +443,16 @@ export const Sermons = () => {
         <Typography variant="h3" component="h2">{Locale.label("sermons.playlists.title")}</Typography>
         {playlists.length > 0 && <CountChip count={playlists.length} />}
       </Stack>
-      <Button variant="outlined" size="small" startIcon={<AddIcon />} onClick={handleAddPlaylist} data-testid="add-playlist-button">{Locale.label("sermons.playlists.addPlaylist", "Add playlist")}</Button>
+      <Button variant="outlined" size="small" startIcon={<AddIcon />} disabled={isDeleting} onClick={handleAddPlaylist} data-testid="add-playlist-button">{Locale.label("sermons.playlists.addPlaylist", "Add playlist")}</Button>
     </Stack>
   );
 
   return (
     <>
       <SermonChrome selected="sermons" actions={getActionButtons()}>
+        {ConfirmDialogElement}
         <Grid container spacing={3} alignItems="flex-start">
-          <Grid size={{ xs: 12, lg: 8 }}>
+          <Grid size={{ xs: 12, lg: 8 }} sx={{ order: { xs: 2, lg: 1 } }}>
             {currentSermon !== null && (
               <Box sx={{ mb: 3 }}>
                 <SermonEdit currentSermon={currentSermon} updatedFunction={handleUpdated} />
@@ -350,11 +463,35 @@ export const Sermons = () => {
                 {sermons.length > 0 && <SearchField value={searchTerm} onChange={handleSearch} label={Locale.label("sermons.searchPlaceholder")} data-testid="sermon-search-input" />}
                 {sermons.length > 0 && (
                   <ResultsBar>
-                    <Typography variant="body2" color="text.secondary">
-                      {Locale.label("sermons.resultCount", "{shown} of {total} sermons").replace("{shown}", filteredSermons.length.toString()).replace("{total}", sermons.length.toString())}
-                    </Typography>
+                    <Stack direction="row" spacing={1.5} alignItems="center" useFlexGap flexWrap="wrap">
+                      <Typography variant="body2" color="text.secondary">
+                        {Locale.label("sermons.resultCount", "{shown} of {total} sermons").replace("{shown}", filteredSermons.length.toString()).replace("{total}", sermons.length.toString())}
+                      </Typography>
+                      {playlistFilterId && (
+                        <FilterChip selected onClick={clearPlaylistFilter} data-testid="playlist-filter-chip">
+                          {getPlaylistTitle(playlistFilterId) || Locale.label("sermons.noPlaylist")}
+                          <CloseIcon fontSize="small" sx={{ ml: 0.5 }} />
+                        </FilterChip>
+                      )}
+                    </Stack>
+                    {(selectedIds.length > 0 || isDeleting || isMoving) && (
+                      <Stack direction="row" spacing={1}>
+                        <Button size="small" variant="outlined" startIcon={<PlaylistIcon />} endIcon={<ArrowDropDownIcon />} disabled={selectionDisabled} onClick={(e) => setMoveAnchor(e.currentTarget)} data-testid="bulk-move-button">
+                          {isMoving ? Locale.label("sermons.bulkMove.moving") : Locale.label("sermons.bulkMove.action").replace("{count}", String(selectedIds.length))}
+                        </Button>
+                        <Menu anchorEl={moveAnchor} open={Boolean(moveAnchor)} onClose={() => setMoveAnchor(null)}>
+                          <MenuItem onClick={() => handleMoveSelected("")}>{Locale.label("sermons.noPlaylist")}</MenuItem>
+                          {playlists.map((p) => <MenuItem key={p.id} onClick={() => handleMoveSelected(p.id || "")}>{p.title}</MenuItem>)}
+                        </Menu>
+                        <Button size="small" color="error" variant="outlined" startIcon={<DeleteIcon />} disabled={selectionDisabled} onClick={handleDeleteSelected}>
+                          {isDeleting ? Locale.label("sermons.bulkDelete.deleting") : Locale.label("sermons.bulkDelete.action").replace("{count}", String(selectedIds.length))}
+                        </Button>
+                      </Stack>
+                    )}
                   </ResultsBar>
                 )}
+                {deleteError && <Alert severity="error" onClose={() => setDeleteError(false)}>{Locale.label("sermons.bulkDelete.error")}</Alert>}
+                {moveError && <Alert severity="error" onClose={() => setMoveError(false)}>{Locale.label("sermons.bulkMove.error")}</Alert>}
                 <Box sx={tableScrollSx} role="region" aria-label={Locale.label("sermons.title")} tabIndex={0}>
                   {getTable()}
                 </Box>
@@ -362,7 +499,7 @@ export const Sermons = () => {
             </Surface>
           </Grid>
 
-          <Grid size={{ xs: 12, lg: 4 }}>
+          <Grid size={{ xs: 12, lg: 4 }} sx={{ order: { xs: 1, lg: 2 } }}>
             <Stack spacing={3}>
               {currentPlaylist !== null && (
                 <Box>
@@ -402,6 +539,9 @@ export const Sermons = () => {
       </SermonChrome>
       <Snackbar open={copySnackbar} autoHideDuration={2500} onClose={() => setCopySnackbar(false)} anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
         <Alert severity="success" variant="filled" onClose={() => setCopySnackbar(false)}>{Locale.label("sermons.podcast.feedUrlCopied")}</Alert>
+      </Snackbar>
+      <Snackbar open={moveSnackbar !== null} autoHideDuration={4000} onClose={() => setMoveSnackbar(null)} anchorOrigin={{ vertical: "bottom", horizontal: "center" }}>
+        <Alert severity="success" variant="filled" onClose={() => setMoveSnackbar(null)}>{moveSnackbar}</Alert>
       </Snackbar>
     </>
   );

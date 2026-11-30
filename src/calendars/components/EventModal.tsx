@@ -5,8 +5,9 @@ import { type EventInterface, type GroupInterface } from "@churchapps/helpers";
 import { Alert, Box, Button, Checkbox, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, ListItemText, MenuItem, Stack, Switch, TextField, Typography } from "@mui/material";
 import PhotoCameraIcon from "@mui/icons-material/PhotoCamera";
 import { GalleryModal } from "../../components/gallery";
-import { type ConflictInterface, type EventTemplateInterface, type ResourceInterface, type RoomInterface } from "../interfaces";
+import { type ConflictInterface, type EventBookingInterface, type EventTemplateInterface, type ResourceInterface, type RoomInterface } from "../interfaces";
 import { EventReminderEdit, type EventReminderEditRef } from "./EventReminderEdit";
+import { categorizedOptions } from "./categoryGroups";
 import { useConfirmDelete } from "../../hooks";
 import { EditRecurringModal, type RecurringEditType } from "./EditRecurringModal";
 
@@ -18,6 +19,9 @@ interface Props {
   initialResourceId?: string;
   // The clicked date of a recurring event; enables the just-this-date / following-dates choice.
   occurrenceStart?: Date;
+  // Duplicate: pre-fill a new event from this one (no id, no repeat), moved to copyStart when given.
+  copyFromEventId?: string;
+  copyStart?: Date;
   onDone: (saved: boolean) => void;
 }
 
@@ -26,9 +30,16 @@ const toInputValue = (d: Date) => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 
+// An all-day event runs from 00:00 on its first date to 23:59 on its last.
+const dayStart = (v: string) => `${v.slice(0, 10)}T00:00`;
+const dayEnd = (v: string) => `${v.slice(0, 10)}T23:59`;
+
 // UNTIL is inclusive, so end the series at the close of the day before the clicked occurrence.
 // EventHelper.getFullRRule feeds dtstart as local wall-clock labelled UTC, so UNTIL must use the same frame.
 const endBefore = (occurrence: Date) => new Date(Date.UTC(occurrence.getFullYear(), occurrence.getMonth(), occurrence.getDate(), 0, 0, -1));
+
+// The API also returns who may view/post event notes (null means the default, staff) and a free-text location.
+type EventWithNotesRoles = EventInterface & { notesViewRole?: string | null; notesPostRole?: string | null; location?: string | null };
 
 export function EventModal(props: Props) {
   const [groups, setGroups] = useState<GroupInterface[]>([]);
@@ -40,9 +51,11 @@ export function EventModal(props: Props) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [photoUrl, setPhotoUrl] = useState("");
+  const [location, setLocation] = useState("");
   const [showGallery, setShowGallery] = useState(false);
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
+  const [allDay, setAllDay] = useState(false);
   const [rRule, setRRule] = useState("");
   const [visibility, setVisibility] = useState("public");
   const [tags, setTags] = useState("");
@@ -57,8 +70,11 @@ export function EventModal(props: Props) {
   const [windowStart, setWindowStart] = useState("");
   const [windowEnd, setWindowEnd] = useState("");
   const [saving, setSaving] = useState(false);
-  const [loading, setLoading] = useState(!!props.eventId);
-  const [existingBookings, setExistingBookings] = useState<any[]>([]);
+  const [loading, setLoading] = useState(!!props.eventId || !!props.copyFromEventId);
+  // How many of each ticked resource the event books; a missing key means 1.
+  const [resourceQuantities, setResourceQuantities] = useState<Record<string, number>>({});
+  const [clearedQuantity, setClearedQuantity] = useState<string | null>(null);
+  const [existingBookings, setExistingBookings] = useState<EventBookingInterface[]>([]);
   const [hasRegistration, setHasRegistration] = useState(false);
   const [seriesStart, setSeriesStart] = useState<Date | null>(null);
   const [recurrenceModalType, setRecurrenceModalType] = useState<"" | "edit" | "delete">("");
@@ -72,6 +88,8 @@ export function EventModal(props: Props) {
   // Inactive rooms and resources leave the pickers, but stay listed while this event still books them.
   const pickableRooms = rooms.filter((r) => r.active !== false || roomIds.includes(r.id || ""));
   const pickableResources = resources.filter((r) => r.active !== false || resourceIds.includes(r.id || ""));
+  // Ticked resources with more than one unit get a quantity box below the picker.
+  const pooledResources = resources.filter((r) => resourceIds.includes(r.id || "") && (r.quantity || 0) > 1);
 
   const toggleCustomWindow = (on: boolean) => {
     setCustomWindow(on);
@@ -83,28 +101,30 @@ export function EventModal(props: Props) {
 
   useEffect(() => {
     if (props.eventId) {
-      ApiHelper.get("/events/" + props.eventId, "ContentApi").then((data: EventInterface) => {
+      ApiHelper.get("/events/" + props.eventId, "ContentApi").then((data: EventWithNotesRoles) => {
         if (data.title) setTitle(data.title);
         if (data.description) setDescription(data.description);
-        // ponytail: cast until @churchapps/helpers publishes photoUrl on EventInterface
-        if ((data as any).photoUrl) setPhotoUrl((data as any).photoUrl);
+        if (data.photoUrl) setPhotoUrl(data.photoUrl);
+        if (data.location) setLocation(data.location);
         if (data.groupId) setGroupId(data.groupId.toString());
         if (data.start) {
           setStart(toInputValue(new Date(data.start)));
           setSeriesStart(new Date(data.start));
         }
         if (data.end) setEnd(toInputValue(new Date(data.end)));
+        setAllDay(!!data.allDay);
         if (data.recurrenceRule) setRRule(data.recurrenceRule);
         if (data.visibility) setVisibility(data.visibility);
         if (data.tags) setTags(data.tags);
-        setNotesViewRole((data as any).notesViewRole || "staff");
-        setNotesPostRole((data as any).notesPostRole || "staff");
+        setNotesViewRole(data.notesViewRole || "staff");
+        setNotesPostRole(data.notesPostRole || "staff");
         setHasRegistration(!!data.registrationEnabled);
       });
-      ApiHelper.get("/eventBookings/event/" + props.eventId, "ContentApi").then((data: any[]) => {
+      ApiHelper.get("/eventBookings/event/" + props.eventId, "ContentApi").then((data: EventBookingInterface[]) => {
         setExistingBookings(data);
-        setRoomIds(data.filter(b => b.roomId).map(b => b.roomId.toString()));
-        setResourceIds(data.filter(b => b.resourceId).map(b => b.resourceId.toString()));
+        setRoomIds(data.filter((b): b is EventBookingInterface & { roomId: string } => !!b.roomId).map(b => b.roomId.toString()));
+        setResourceIds(data.filter((b): b is EventBookingInterface & { resourceId: string } => !!b.resourceId).map(b => b.resourceId.toString()));
+        setResourceQuantities(Object.fromEntries(data.filter((b): b is EventBookingInterface & { resourceId: string } => !!b.resourceId).map(b => [b.resourceId.toString(), b.quantity ?? 1])));
         const first = data[0];
         if (first) {
           if (first.setupMinutes || first.teardownMinutes) {
@@ -120,6 +140,45 @@ export function EventModal(props: Props) {
       }).finally(() => setLoading(false));
     }
   }, [props.eventId]);
+
+  useEffect(() => {
+    if (!props.copyFromEventId) return;
+    const sourceId = props.copyFromEventId;
+    Promise.all([
+      ApiHelper.get("/events/" + sourceId, "ContentApi"),
+      ApiHelper.get("/eventBookings/event/" + sourceId, "ContentApi")
+    ]).then(([data, bookings]: [EventWithNotesRoles, EventBookingInterface[]]) => {
+      // A recurring source loads its first date; the copy lands on the date that was clicked.
+      const shift = props.copyStart && data.start ? props.copyStart.getTime() - new Date(data.start).getTime() : 0;
+      const moved = (d: Date | string) => toInputValue(new Date(new Date(d).getTime() + shift));
+      if (data.title) setTitle(data.title + " " + Locale.label("calendars.calendarEvent.copySuffix"));
+      if (data.description) setDescription(data.description);
+      if (data.photoUrl) setPhotoUrl(data.photoUrl);
+      if (data.location) setLocation(data.location);
+      if (data.groupId) setGroupId(data.groupId.toString());
+      if (data.start) setStart(moved(data.start));
+      if (data.end) setEnd(moved(data.end));
+      setAllDay(!!data.allDay);
+      if (data.visibility) setVisibility(data.visibility);
+      if (data.tags) setTags(data.tags);
+      setNotesViewRole(data.notesViewRole || "staff");
+      setNotesPostRole(data.notesPostRole || "staff");
+      // Fresh bookings (no ids or status) so the copy goes through the usual approval.
+      const resourceBookings = bookings.filter((b): b is EventBookingInterface & { resourceId: string } => !!b.resourceId);
+      setRoomIds(bookings.filter((b): b is EventBookingInterface & { roomId: string } => !!b.roomId).map(b => b.roomId.toString()));
+      setResourceIds(resourceBookings.map(b => b.resourceId.toString()));
+      setResourceQuantities(Object.fromEntries(resourceBookings.map(b => [b.resourceId.toString(), b.quantity ?? 1])));
+      const first = bookings[0];
+      if (first?.setupMinutes || first?.teardownMinutes) {
+        setSetupMinutes(first.setupMinutes?.toString() || "");
+        setTeardownMinutes(first.teardownMinutes?.toString() || "");
+      } else if (first?.startTime && first.endTime) {
+        setCustomWindow(true);
+        setWindowStart(moved(first.startTime));
+        setWindowEnd(moved(first.endTime));
+      }
+    }).finally(() => setLoading(false));
+  }, [props.copyFromEventId]);
 
   useEffect(() => {
     ApiHelper.get("/groups/tag/standard", "MembershipApi").then(setGroups);
@@ -154,14 +213,22 @@ export function EventModal(props: Props) {
         startTime: customWindow && windowStart ? new Date(windowStart) : undefined,
         endTime: customWindow && windowEnd ? new Date(windowEnd) : undefined,
         roomIds,
-        resources: resourceIds.map((id) => ({ resourceId: id, quantity: 1 })),
+        resources: resourceIds.map((id) => ({ resourceId: id, quantity: resourceQuantities[id] ?? 1 })),
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
       }, "ContentApi").then(setConflicts).catch(() => setConflicts([]));
     }, 400);
     return () => clearTimeout(timeout);
   }, [
-    start, end, rRule, roomIds, resourceIds, setupMinutes, teardownMinutes, customWindow, windowStart, windowEnd
+    start, end, rRule, roomIds, resourceIds, resourceQuantities, setupMinutes, teardownMinutes, customWindow, windowStart, windowEnd
   ]);
+
+  const changeQuantity = (id: string, raw: string, max: number) => {
+    setClearedQuantity(raw.trim() ? null : id);
+    if (!raw.trim()) return;
+    const n = parseInt(raw, 10);
+    const qty = Math.min(Math.max(Number.isNaN(n) ? 1 : n, 1), max);
+    setResourceQuantities((prev) => ({ ...prev, [id]: qty }));
+  };
 
   const applyTemplate = (id: string) => {
     setTemplateId(id);
@@ -172,15 +239,27 @@ export function EventModal(props: Props) {
     if (template.visibility) setVisibility(template.visibility);
     if (template.roomIds) setRoomIds(template.roomIds.split(",").filter((r) => r));
     if (template.resourcesJson) {
-      try { setResourceIds(JSON.parse(template.resourcesJson).map((r: any) => r.resourceId)); } catch { /* malformed template JSON */ }
+      try { setResourceIds(JSON.parse(template.resourcesJson).map((r: { resourceId: string }) => r.resourceId)); } catch { /* malformed template JSON */ }
     }
-    if (template.durationMinutes && start) {
+    if (template.durationMinutes && start && !allDay) {
       const startDate = new Date(start);
       setEnd(toInputValue(new Date(startDate.getTime() + template.durationMinutes * 60 * 1000)));
     }
   };
 
+  const toggleAllDay = (on: boolean) => {
+    setAllDay(on);
+    if (on) {
+      if (start) setStart(dayStart(start));
+      if (end || start) setEnd(dayEnd(end || start));
+    }
+  };
+
   const handleStartChange = (value: string) => {
+    if (allDay) {
+      setStart(value ? dayStart(value) : "");
+      return;
+    }
     setStart(value);
     const template = templates.find((t) => t.id === templateId);
     if (value && template?.durationMinutes) setEnd(toInputValue(new Date(new Date(value).getTime() + template.durationMinutes * 60 * 1000)));
@@ -192,9 +271,10 @@ export function EventModal(props: Props) {
     title,
     description,
     photoUrl: photoUrl || null,
+    location: location.trim() || null,
     start: new Date(start),
     end: new Date(end),
-    allDay: false,
+    allDay,
     visibility,
     tags: tags.trim() || null,
     notesViewRole: notesViewRole === "staff" ? null : notesViewRole,
@@ -216,8 +296,8 @@ export function EventModal(props: Props) {
       window.startTime = new Date(new Date(windowStart).getTime() + shift);
       window.endTime = new Date(new Date(windowEnd).getTime() + shift);
     }
-    const priorBooking = (match: (b: any) => boolean) => {
-      const existing = existingBookings.find(match) || {};
+    const priorBooking = (match: (b: EventBookingInterface) => boolean) => {
+      const existing: EventBookingInterface = existingBookings.find(match) || {};
       if (!splitOff) return existing;
       const { id: _id, ...rest } = existing;
       return rest;
@@ -226,12 +306,14 @@ export function EventModal(props: Props) {
     const newRoomBookings = roomIds.map((roomId) => ({ ...priorBooking(b => b.roomId === roomId), eventId, roomId, ...window }));
     const newResourceBookings = resourceIds.map((resourceId) => {
       const existing = priorBooking(b => b.resourceId === resourceId);
-      return { ...existing, eventId, resourceId, quantity: existing.quantity ?? 1, ...window };
+      return { ...existing, eventId, resourceId, quantity: resourceQuantities[resourceId] ?? existing.quantity ?? 1, ...window };
     });
 
     const bookings = [...newRoomBookings, ...newResourceBookings];
 
-    const toDelete = splitOff ? [] : existingBookings.filter(b => !roomIds.includes(b.roomId) && !resourceIds.includes(b.resourceId));
+    const bookedRoomIds: (string | undefined)[] = roomIds;
+    const bookedResourceIds: (string | undefined)[] = resourceIds;
+    const toDelete = splitOff ? [] : existingBookings.filter(b => !bookedRoomIds.includes(b.roomId) && !bookedResourceIds.includes(b.resourceId));
 
     if (!savedRef.current.bookings) {
       for (const b of toDelete) {
@@ -375,14 +457,24 @@ export function EventModal(props: Props) {
                 <Button variant="outlined" size="small" onClick={() => setShowGallery(true)} data-testid="new-event-photo-button">
                   {photoUrl ? Locale.label("common.changePhoto") : Locale.label("calendars.newEvent.addPhoto")}
                 </Button>
+                {photoUrl && (
+                  <Button variant="text" size="small" color="error" onClick={() => setPhotoUrl("")} data-testid="new-event-remove-photo-button">
+                    {Locale.label("calendars.newEvent.removePhoto", "Remove Photo")}
+                  </Button>
+                )}
                 <Typography variant="caption" color="text.secondary">{Locale.label("calendars.newEvent.photoHint")}</Typography>
               </Stack>
             </Stack>
             <TextField fullWidth label={Locale.label("calendars.newEvent.description")} value={description} onChange={(e) => setDescription(e.target.value)} multiline rows={3} helperText={Locale.label("calendars.newEvent.descriptionHint")} data-testid="new-event-description-input" />
+            <TextField fullWidth label={Locale.label("calendars.newEvent.location")} value={location} onChange={(e) => setLocation(e.target.value)} helperText={Locale.label("calendars.newEvent.locationHint")} inputProps={{ maxLength: 255 }} data-testid="new-event-location-input" />
             <Stack direction="row" spacing={2}>
-              <TextField fullWidth type="datetime-local" label={Locale.label("calendars.newEvent.start")} value={start} onChange={(e) => handleStartChange(e.target.value)} InputLabelProps={{ shrink: true }} data-testid="new-event-start-input" />
-              <TextField fullWidth type="datetime-local" label={Locale.label("calendars.newEvent.end")} value={end} onChange={(e) => setEnd(e.target.value)} InputLabelProps={{ shrink: true }} data-testid="new-event-end-input" />
+              <TextField fullWidth type={allDay ? "date" : "datetime-local"} label={Locale.label("calendars.newEvent.start")} value={allDay ? start.slice(0, 10) : start} onChange={(e) => handleStartChange(e.target.value)} InputLabelProps={{ shrink: true }} data-testid="new-event-start-input" />
+              <TextField fullWidth type={allDay ? "date" : "datetime-local"} label={Locale.label("calendars.newEvent.end")} value={allDay ? end.slice(0, 10) : end} onChange={(e) => setEnd(allDay && e.target.value ? dayEnd(e.target.value) : e.target.value)} InputLabelProps={{ shrink: true }} data-testid="new-event-end-input" />
             </Stack>
+            <FormControlLabel
+              control={<Switch checked={allDay} onChange={(e) => toggleAllDay(e.target.checked)} data-testid="new-event-all-day-toggle" />}
+              label={Locale.label("calendars.newEvent.allDay")}
+            />
             <Stack direction="row" spacing={2} alignItems="center">
               <FormControlLabel
                 control={<Checkbox checked={!!rRule} onChange={(e) => handleToggleRecurring(e.target.checked)} data-testid="new-event-recurring-checkbox" />}
@@ -414,10 +506,10 @@ export function EventModal(props: Props) {
                 label={Locale.label("calendars.newEvent.rooms")}
                 value={roomIds}
                 onChange={(e) => setRoomIds(e.target.value as unknown as string[])}
-                SelectProps={{ multiple: true, renderValue: (selected: any) => rooms.filter((r) => selected.includes(r.id)).map((r) => r.name).join(", ") }}
+                SelectProps={{ multiple: true, renderValue: (selected) => rooms.filter((r) => (selected as (string | undefined)[]).includes(r.id)).map((r) => r.name).join(", ") }}
                 data-testid="new-event-rooms-select"
               >
-                {pickableRooms.map((r) => (
+                {categorizedOptions(pickableRooms, (r) => (
                   <MenuItem key={r.id} value={r.id} sx={{ whiteSpace: "normal" }}>
                     <Checkbox checked={roomIds.includes(r.id || "")} size="small" />
                     <ListItemText
@@ -435,10 +527,10 @@ export function EventModal(props: Props) {
                 label={Locale.label("calendars.newEvent.resources")}
                 value={resourceIds}
                 onChange={(e) => setResourceIds(e.target.value as unknown as string[])}
-                SelectProps={{ multiple: true, renderValue: (selected: any) => resources.filter((r) => selected.includes(r.id)).map((r) => r.name).join(", ") }}
+                SelectProps={{ multiple: true, renderValue: (selected) => resources.filter((r) => (selected as (string | undefined)[]).includes(r.id)).map((r) => r.name).join(", ") }}
                 data-testid="new-event-resources-select"
               >
-                {pickableResources.map((r) => (
+                {categorizedOptions(pickableResources, (r) => (
                   <MenuItem key={r.id} value={r.id} sx={{ whiteSpace: "normal" }}>
                     <Checkbox checked={resourceIds.includes(r.id || "")} size="small" />
                     <ListItemText primary={r.name} secondary={r.description || undefined} />
@@ -446,6 +538,22 @@ export function EventModal(props: Props) {
                 ))}
               </TextField>
             )}
+            {pooledResources.map((r) => (
+              <Stack key={r.id} direction="row" spacing={2} alignItems="center">
+                <Typography sx={{ flex: 1 }}>{r.name}</Typography>
+                <TextField
+                  type="number"
+                  size="small"
+                  label={Locale.label("calendars.newEvent.quantity")}
+                  value={clearedQuantity === r.id ? "" : resourceQuantities[r.id || ""] ?? 1}
+                  onChange={(e) => changeQuantity(r.id || "", e.target.value, r.quantity || 1)}
+                  onBlur={() => setClearedQuantity(null)}
+                  inputProps={{ min: 1, max: r.quantity, "data-testid": "new-event-resource-quantity-" + r.id }}
+                  helperText={Locale.label("calendars.newEvent.available").replace("{}", String(r.quantity))}
+                  sx={{ width: 160 }}
+                />
+              </Stack>
+            ))}
             {hasBookings && (
               <>
                 {!customWindow && (

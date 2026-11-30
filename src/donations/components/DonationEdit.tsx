@@ -1,6 +1,6 @@
 import { Alert, FormControl, Grid, InputLabel, MenuItem, Select, TextField, Box } from "@mui/material";
 import React, { memo, useCallback, useMemo } from "react";
-import { Controller, useForm } from "react-hook-form";
+import { Controller, useForm, useWatch } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 import { PersonAdd } from "../../components";
 import { ApiHelper, DateHelper, UniqueIdHelper, PersonHelper, Locale, Permissions, UserHelper } from "@churchapps/apphelper";
@@ -10,6 +10,7 @@ import { FundDonations } from "@churchapps/apphelper/donations";
 import { type DonationBatchInterface, type DonationInterface, type FundDonationInterface, type FundInterface, type PersonInterface } from "@churchapps/helpers";
 import { AppDatePicker } from "../../components";
 import { batchOptionLabel, batchOptions } from "./batchOptions";
+import { CustomSlot, useEditScreenFields, useFormCustomization, requiredOverrideErrors, useCustomValuesSaver } from "../../customizations";
 
 interface Props {
   donationId: string;
@@ -23,11 +24,20 @@ interface Props {
   currency?: string;
 }
 
-type AnyRecord = Record<string, any>;
+interface DonationFormValues {
+  date: string;
+  method: string;
+  methodDetails: string;
+  memo: string;
+  notes: string;
+}
+
+// The Api also returns the gateway transaction id for online gifts.
+type EditableDonation = DonationInterface & { transactionId?: string };
 
 export const DonationEdit = memo((props: Props) => {
   "use no memo"; // compiler caches register() results, breaking RHF field re-registration after reset()
-  const [donation, setDonation] = React.useState<DonationInterface>({});
+  const [donation, setDonation] = React.useState<EditableDonation>({});
   const [fundDonations, setFundDonations] = React.useState<FundDonationInterface[]>([]);
   const [showSelectPerson, setShowSelectPerson] = React.useState(false);
   const [refunding, setRefunding] = React.useState(false);
@@ -35,12 +45,25 @@ export const DonationEdit = memo((props: Props) => {
   const [saveError, setSaveError] = React.useState("");
   const [batches, setBatches] = React.useState<DonationBatchInterface[]>([]);
 
-  const { register, handleSubmit, reset, control, watch } = useForm<AnyRecord>({ defaultValues: { date: "", method: "Check", methodDetails: "", memo: "", notes: "" } });
+  const { register, handleSubmit, reset, control, watch } = useForm<DonationFormValues>({ defaultValues: { date: "", method: "Check", methodDetails: "", memo: "", notes: "" } });
   const method = watch("method");
   const methodDetails = watch("methodDetails");
 
   const { confirm, ConfirmDialogElement } = useConfirmDelete();
   const navigate = useNavigate();
+
+  const donationId = UniqueIdHelper.isMissing(props.donationId) ? null : props.donationId;
+  const extra = useEditScreenFields({ screenId: "donation.edit", entityId: donationId, record: donation });
+  const saveCustomValues = useCustomValuesSaver(extra);
+  // showIf sees the signed-in user, the gift as typed and the custom values being edited.
+  const dv = useWatch({ control });
+  const fc = useFormCustomization("donation.edit", { ...extra.scope, donation: { ...((extra.scope.donation as object) || {}), ...(dv.date ? { donationDate: dv.date } : {}), method: dv.method, methodDetails: dv.methodDetails, notes: dv.notes } });
+  const personO = fc.field("donation.personId");
+  const dateO = fc.field("donation.donationDate");
+  const methodO = fc.field("donation.method");
+  const detailsO = fc.field("donation.methodDetails");
+  const memoO = fc.field("donation.memo");
+  const notesO = fc.field("donation.notes");
 
   const handleCancel = useCallback(() => props.updatedFunction(), [props.updatedFunction]);
 
@@ -58,9 +81,9 @@ export const DonationEdit = memo((props: Props) => {
     try {
       await ApiHelper.post("/donate/refund/" + donation.id, {}, "GivingApi");
       props.updatedFunction();
-    } catch (e: any) {
+    } catch (e) {
       // ApiHelper rethrows the raw JSON body as the message, so dig the gateway error out of it.
-      let message = e?.message || "";
+      let message = e instanceof Error ? e.message : "";
       try { message = JSON.parse(message).error || message; } catch { /* not JSON */ }
       setRefundError(message || Locale.label("donations.donationEdit.refundFailed"));
     }
@@ -68,8 +91,7 @@ export const DonationEdit = memo((props: Props) => {
   }, [donation.id, props.updatedFunction, confirm]);
 
   const refundButton = useMemo(() => {
-    const d = donation as any;
-    if (!UserHelper.checkAccess(Permissions.givingApi.donations.edit) || d.status !== "complete" || !d.transactionId) return null;
+    if (!UserHelper.checkAccess(Permissions.givingApi.donations.edit) || donation.status !== "complete" || !donation.transactionId) return null;
     return (
       <LoadingButton color="warning" loading={refunding} onClick={handleRefund} data-testid="refund-donation">
         {Locale.label("donations.donationEdit.refund")}
@@ -89,15 +111,29 @@ export const DonationEdit = memo((props: Props) => {
 
   const getDeleteFunction = useCallback(() => (UniqueIdHelper.isMissing(props.donationId) ? undefined : handleDelete), [props.donationId, handleDelete]);
 
-  const onValid = async (values: AnyRecord) => {
+  const onValid = async (values: DonationFormValues) => {
     // donation.amount follows the fund rows (handleFundDonationsChange), so a gift with nothing in any fund is caught here.
     if (!((donation.amount || 0) > 0)) {
       setSaveError(Locale.label("donations.logGift.amountError", "Enter an amount greater than zero, such as 25.00."));
       return;
     }
+    const errs = [
+      ...requiredOverrideErrors([
+        { override: dateO, value: values.date, label: dateO.label ?? Locale.label("donations.donationEdit.date") },
+        { override: methodO, value: values.method, label: methodO.label ?? Locale.label("donations.donationEdit.method") },
+        { override: method === "Cash" ? { hidden: true } : detailsO, value: values.methodDetails, label: detailsO.label ?? Locale.label("donations.donationEdit.methodDetails", "Method details") },
+        { override: memoO, value: values.memo, label: memoO.label ?? Locale.label("donations.donationEdit.memo") },
+        { override: notesO, value: values.notes, label: notesO.label ?? Locale.label("donations.donationEdit.notesInternal") }
+      ]),
+      ...extra.validate()
+    ];
+    if (errs.length) {
+      setSaveError(errs.join(" "));
+      return;
+    }
     // New gifts are stamped with the church currency; edited gifts keep the currency they were entered in.
     const currency = (donation.currency || props.currency || "usd").toLowerCase();
-    const donationToSave: DonationInterface & { memo?: string } = {
+    const donationToSave: DonationInterface & { memo?: string } = extra.applyNative({
       ...donation,
       currency,
       donationDate: values.date ? DateHelper.formatHtml5Date(values.date) : undefined,
@@ -105,7 +141,7 @@ export const DonationEdit = memo((props: Props) => {
       methodDetails: values.methodDetails,
       memo: values.memo,
       notes: values.notes
-    };
+    });
     setSaveError("");
     try {
       // A new gift carries its fund rows so a Donation trigger sees the funds when it fires.
@@ -115,6 +151,7 @@ export const DonationEdit = memo((props: Props) => {
       const id = data[0].id;
       setDonation((prev) => ({ ...prev, id }));
       if (isNew) {
+        await saveCustomValues(id);
         if (donationToSave.donationDate) props.onDateChange?.(donationToSave.donationDate);
         props.updatedFunction();
         return;
@@ -128,6 +165,7 @@ export const DonationEdit = memo((props: Props) => {
       });
       if (fDonations.length > 0) promises.push(ApiHelper.post("/funddonations", fDonations, "GivingApi"));
       await Promise.all(promises);
+      await saveCustomValues(id);
       props.updatedFunction();
     } catch {
       setSaveError(Locale.label("common.saveError"));
@@ -142,23 +180,23 @@ export const DonationEdit = memo((props: Props) => {
       const fd: FundDonationInterface = { amount: 0, fundId: props.funds[0]?.id };
       setFundDonations([fd]);
     } else {
-      ApiHelper.get("/donations/" + props.donationId, "GivingApi").then(async (data: DonationInterface) => {
+      ApiHelper.get("/donations/" + props.donationId, "GivingApi").then(async (data: EditableDonation) => {
         if (!UniqueIdHelper.isMissing(data.personId)) data.person = await ApiHelper.get("/people/" + data.personId!.toString(), "MembershipApi");
         if (data.donationDate) data.donationDate = DateHelper.formatHtml5Date(data.donationDate);
         setDonation(data);
-        reset({ date: (data.donationDate as string) || "", method: data.method || "Check", methodDetails: data.methodDetails || "", memo: (data as any).memo || "", notes: data.notes || "" });
+        reset({ date: (data.donationDate as string) || "", method: data.method || "Check", methodDetails: data.methodDetails || "", memo: data.memo || "", notes: data.notes || "" });
       });
-      ApiHelper.get("/funddonations?donationId=" + props.donationId, "GivingApi").then((data: any) => setFundDonations(data));
+      ApiHelper.get("/funddonations?donationId=" + props.donationId, "GivingApi").then((data: FundDonationInterface[]) => setFundDonations(data));
       ApiHelper.get("/donationbatches", "GivingApi").then((data: DonationBatchInterface[]) => setBatches(data || [])).catch(() => setBatches([]));
     }
   }, [props.donationId, props.batchId, props.batchDate, props.funds, reset]);
 
   const methodDetailsField = useMemo(() => {
-    if (method === "Cash") return null;
+    if (method === "Cash" || detailsO.hidden) return null;
     const label = method === "Check" ? Locale.label("donations.donationEdit.checkNum") : method === "In-Kind" ? Locale.label("donations.donationEdit.item") : Locale.label("donations.donationEdit.lastDig");
     const placeholder = method === "Check" ? Locale.label("placeholders.donation.checkNumber") : method === "In-Kind" ? Locale.label("placeholders.donation.item") : Locale.label("placeholders.donation.lastDigits");
-    return <TextField fullWidth label={label} InputLabelProps={{ shrink: !!methodDetails }} placeholder={placeholder} {...register("methodDetails")} />;
-  }, [method, methodDetails, register]);
+    return <TextField fullWidth label={detailsO.label ?? label} InputLabelProps={{ shrink: !!methodDetails }} placeholder={detailsO.placeholder ?? placeholder} helperText={detailsO.helperText} inputProps={detailsO.readOnly ? { readOnly: true } : undefined} {...register("methodDetails")} />;
+  }, [method, methodDetails, register, detailsO]);
 
   // Moving a gift to another batch is an edit, so it fires no Donation workflow trigger the way re-entering it would.
   const batchField = useMemo(() => {
@@ -176,6 +214,9 @@ export const DonationEdit = memo((props: Props) => {
       </Grid>
     );
   }, [props.donationId, batches, donation]);
+
+  // Offer "Add New Person" only to staff who may create people.
+  const canCreatePerson = UserHelper.checkAccess(Permissions.membershipApi.people.edit);
 
   const handlePersonAdd = useCallback((p: PersonInterface | null) => {
     const d = { ...donation } as DonationInterface;
@@ -198,7 +239,7 @@ export const DonationEdit = memo((props: Props) => {
     if (showSelectPerson) {
       return (
         <>
-          <PersonAdd getPhotoUrl={PersonHelper.getPhotoUrl} addFunction={handlePersonAdd} />
+          <PersonAdd getPhotoUrl={PersonHelper.getPhotoUrl} addFunction={handlePersonAdd} onCreate={canCreatePerson ? handlePersonAdd : undefined} showCreatePersonOnNotFound={canCreatePerson} />
           <hr />
           <button type="button" className="text-decoration" onClick={handleAnonymousSelect} style={{ background: "none", border: 0, padding: 0, color: "var(--link)", cursor: "pointer" }}>
             {Locale.label("donations.donationEdit.anon")}
@@ -225,23 +266,25 @@ export const DonationEdit = memo((props: Props) => {
         {refundError && <Alert severity="error" data-testid="refund-error">{refundError}</Alert>}
         {saveError && <Alert severity="error">{saveError}</Alert>}
         <Box>
-          <label>{Locale.label("common.person")}</label>
+          <label>{personO.label ?? Locale.label("common.person")}</label>
           {personSection}
         </Box>
         <Grid container spacing={2}>
-          <Grid size={{ xs: 12, sm: 6 }}>
-            <Controller name="date" control={control} render={({ field }) => (
-              <AppDatePicker fullWidth label={Locale.label("donations.donationEdit.date")} data-testid="donation-date-input" aria-label={Locale.label("donations.donationEdit.ariaDate")} {...field} />
-            )} />
-          </Grid>
-          <Grid size={{ xs: 12, sm: 6 }}>
+          {!dateO.hidden && (
+            <Grid size={{ xs: 12, sm: 6 }}>
+              <Controller name="date" control={control} render={({ field }) => (
+                <AppDatePicker fullWidth label={dateO.label ?? Locale.label("donations.donationEdit.date")} helperText={dateO.helperText} data-testid="donation-date-input" aria-label={Locale.label("donations.donationEdit.ariaDate")} {...field} disabled={dateO.readOnly ?? field.disabled} />
+              )} />
+            </Grid>
+          )}
+          {!methodO.hidden && <Grid size={{ xs: 12, sm: 6 }}>
             <Controller
               control={control}
               name="method"
               render={({ field }) => (
                 <FormControl fullWidth>
-                  <InputLabel id="method">{Locale.label("donations.donationEdit.method")}</InputLabel>
-                  <Select {...field} labelId="method" label={Locale.label("donations.donationEdit.method")} data-testid="payment-method-select" aria-label={Locale.label("donations.donationEdit.ariaMethod")}>
+                  <InputLabel id="method">{methodO.label ?? Locale.label("donations.donationEdit.method")}</InputLabel>
+                  <Select {...field} labelId="method" label={methodO.label ?? Locale.label("donations.donationEdit.method")} data-testid="payment-method-select" aria-label={Locale.label("donations.donationEdit.ariaMethod")} readOnly={methodO.readOnly}>
                     <MenuItem value="Check">{Locale.label("donations.donationEdit.check")}</MenuItem>
                     <MenuItem value="Cash">{Locale.label("donations.donationEdit.cash")}</MenuItem>
                     <MenuItem value="Card">{Locale.label("donations.donationEdit.card")}</MenuItem>
@@ -250,13 +293,14 @@ export const DonationEdit = memo((props: Props) => {
                 </FormControl>
               )}
             />
-          </Grid>
+          </Grid>}
           {batchField}
         </Grid>
         {methodDetailsField}
         <FundDonations fundDonations={fundDonations} funds={props.funds} updatedFunction={handleFundDonationsChange} currency={props?.currency} />
-        <TextField fullWidth label={Locale.label("donations.donationEdit.memo")} data-testid="donation-memo-input" {...register("memo")} />
-        <TextField fullWidth label={Locale.label("donations.donationEdit.notesInternal")} data-cy="note" multiline placeholder={Locale.label("placeholders.donation.notes")} data-testid="donation-notes-input" aria-label={Locale.label("donations.donationEdit.ariaNotes")} {...register("notes")} />
+        {!memoO.hidden && <TextField fullWidth label={memoO.label ?? Locale.label("donations.donationEdit.memo")} placeholder={memoO.placeholder} helperText={memoO.helperText} inputProps={memoO.readOnly ? { readOnly: true } : undefined} data-testid="donation-memo-input" {...register("memo")} />}
+        {!notesO.hidden && <TextField fullWidth label={notesO.label ?? Locale.label("donations.donationEdit.notesInternal")} data-cy="note" multiline placeholder={notesO.placeholder ?? Locale.label("placeholders.donation.notes")} helperText={notesO.helperText} inputProps={notesO.readOnly ? { readOnly: true } : undefined} data-testid="donation-notes-input" aria-label={Locale.label("donations.donationEdit.ariaNotes")} {...register("notes")} />}
+        <CustomSlot screenId="donation.edit" slot="fields.extra" layout="grid" context={extra.slotContext} wrap={(c) => <Grid container spacing={2}>{c}</Grid>} />
       </FormCard>
     </>
   );

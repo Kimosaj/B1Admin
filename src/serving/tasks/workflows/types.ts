@@ -9,11 +9,13 @@ export interface WorkflowStepActionInterface {
 
 declare module "@churchapps/helpers" {
   interface WorkflowInterface { workflowType?: string | null }
-  interface TaskInterface { assignmentId?: string | null }
+  interface TaskInterface { assignmentId?: string | null; triggerId?: string | null }
 
   interface WorkflowBoardInterface {
     actions?: WorkflowStepActionInterface[];
   }
+
+  interface WorkflowStepInterface { instructions?: string | null }
 }
 
 export const ACTION_TYPES = [
@@ -22,3 +24,5 @@ export const ACTION_TYPES = [
 export type ActionType = (typeof ACTION_TYPES)[number];
 
 export const SETTABLE_PERSON_FIELDS = ["membershipStatus", "maritalStatus", "gender", "city", "state", "zip"];
+// A Set Field action addresses one of the church's custom person fields as this prefix plus the field id.
+export const CUSTOM_FIELD_PREFIX = "personField_";

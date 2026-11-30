@@ -376,9 +376,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@churchapps/apphelper@npm:^1.11.6":
-  version: 1.11.6
-  resolution: "@churchapps/apphelper@npm:1.11.6"
+"@churchapps/apphelper@npm:^1.15.3":
+  version: 1.15.3
+  resolution: "@churchapps/apphelper@npm:1.15.3"
   dependencies:
     "@emotion/cache": "npm:^11.14.0"
     "@emotion/react": "npm:^11.14.0"
@@ -440,20 +440,29 @@ __metadata:
       optional: true
     react-google-recaptcha:
       optional: true
-  checksum: 10c0/83bf9267797e87e1efa52f7f11a49a670976f6c20e1a5da2c0b1b50d1b7b492da82f311e33fe6f7b17ba99a79ee6338276b32286e05f070dd0f1553ba2831b7f
+  checksum: 10c0/6b3cd9e586fa7b40c5cdb304d74b64eb3d30347ac8d1fc492d81de2a6f7e014b1634a19a84d53422a98364b1313c5e5c3778ec8dd4dbca51dd68dc37eb1d11c4
   languageName: node
   linkType: hard
 
-"@churchapps/content-providers@npm:^0.17.0":
-  version: 0.17.0
-  resolution: "@churchapps/content-providers@npm:0.17.0"
-  checksum: 10c0/5521c0e3f97f8606d9e66d9a2f6a845e0f70a6cdf5f4363f63f943c406ea299e468e8fb2ee13107ab9cb34d1b34f42f720e32a9d7e22c9029ead80ea97186f4a
+"@churchapps/content-providers@npm:^0.18.1":
+  version: 0.18.1
+  resolution: "@churchapps/content-providers@npm:0.18.1"
+  checksum: 10c0/511587bbfff2308d80e1f6ec12aba48d78c57b61fa08665834171eaad751d57c3b53d37ccf3a071c95cd3cb167088e26fa261e9319af3c1192c7339393273d0d
   languageName: node
   linkType: hard
 
-"@churchapps/helpers@npm:^2.16.1":
-  version: 2.16.1
-  resolution: "@churchapps/helpers@npm:2.16.1"
+"@churchapps/customizations@npm:^0.1.0":
+  version: 0.1.0
+  resolution: "@churchapps/customizations@npm:0.1.0"
+  bin:
+    churchapps-customizations: dist/cli.cjs
+  checksum: 10c0/4baddd00e557180c301cd3a01c0f45d1be49c7657ba9f21f10aec53d17b15f838e4b620af91e6911688c41a7049b4623706d9769b4a0de76ab23aa18204afffb
+  languageName: node
+  linkType: hard
+
+"@churchapps/helpers@npm:^2.18.0":
+  version: 2.18.0
+  resolution: "@churchapps/helpers@npm:2.18.0"
   dependencies:
     dayjs: "npm:^1.11.20"
   peerDependencies:
@@ -461,7 +470,7 @@ __metadata:
   peerDependenciesMeta:
     rrule:
       optional: true
-  checksum: 10c0/09fecb251965278239b0830229ca5611020e6b0b1961be282927ab0c1200110d0be695b6a69612ec735123702a09d63195f6b02745b1bfdc5ffa48bc926d0afd
+  checksum: 10c0/5e05d15bd6f11e5da2b99e3bf9b6936dab5c64cda3a985f7ec534d086ae12310ff4fd1ccb9e95a96acb90ac45bdfb7ca7f305fcbdfcc86ed662bafcad0304e5a
   languageName: node
   linkType: hard
 
@@ -2690,9 +2699,10 @@ __metadata:
   resolution: "b1admin@workspace:."
   dependencies:
     "@babel/core": "npm:^8.0.1"
-    "@churchapps/apphelper": "npm:^1.11.6"
-    "@churchapps/content-providers": "npm:^0.17.0"
-    "@churchapps/helpers": "npm:^2.16.1"
+    "@churchapps/apphelper": "npm:^1.15.3"
+    "@churchapps/content-providers": "npm:^0.18.1"
+    "@churchapps/customizations": "npm:^0.1.0"
+    "@churchapps/helpers": "npm:^2.18.0"
     "@eslint/js": "npm:^10.0.1"
     "@mui/icons-material": "npm:^7.3.11"
     "@mui/material": "npm:^7.3.11"
