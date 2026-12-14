@@ -1026,6 +1026,93 @@ test.describe.serial("Reject a request with a reason", () => {
   });
 });
 
+// #1748: staff see the rejection reason on the requester's person record, the way the member sees it in the app.
+test.describe.serial("Rejection reasons on the person record", () => {
+  const API = process.env.API_BASE || "http://localhost:8084";
+  const stamp = Date.now();
+  const groupName = `Zacchaeus Record Reason Approvers ${stamp}`;
+  const roomName = `Zacchaeus Record Reason Room ${stamp}`;
+  const reasonTitle = `Zacchaeus Record Reason Request ${stamp}`;
+  const roomTitle = `Zacchaeus Record Room Request ${stamp}`;
+  const blankTitle = `Zacchaeus Record No Reason Request ${stamp}`;
+  const eventReason = `The fellowship hall is being painted ${stamp}.`;
+  const roomReason = `That room is promised to the youth that night ${stamp}.`;
+  let ctx: APIRequestContext;
+  let jwt: string;
+  let personId: string;
+  let groupId: string;
+  let roomId: string;
+  let reasonEventId: string;
+  let roomEventId: string;
+  let blankEventId: string;
+  let page: Page;
+
+  const auth = () => ({ headers: { Authorization: "Bearer " + jwt } });
+
+  test.beforeAll(async ({ browser, playwright }) => {
+    ctx = await playwright.request.newContext();
+    const body = await (await ctx.post(`${API}/membership/users/login`, { data: { email: "demo@b1.church", password: "password" } })).json();
+    const ucs: { church?: { id?: string }; jwt: string; person: { id: string } }[] = body.userChurches || [];
+    const uc = ucs.find((c) => c.church?.id === "CHU00000001") || ucs[0];
+    jwt = uc.jwt;
+    personId = uc.person.id;
+    groupId = (await (await ctx.post(`${API}/membership/groups`, { ...auth(), data: [{ name: groupName, categoryName: "Approvals Test", tags: "standard" }] })).json())[0].id;
+    roomId = (await (await ctx.post(`${API}/content/rooms`, { ...auth(), data: [{ name: roomName, approvalGroupId: groupId }] })).json())[0].id;
+    const start = new Date();
+    start.setDate(start.getDate() + 13);
+    start.setHours(18, 0, 0, 0);
+    const end = new Date(start);
+    end.setHours(19);
+    const request = async (title: string, roomIds?: string[]) => (await (await ctx.post(`${API}/content/events/request`, { ...auth(), data: { title, start: start.toISOString(), end: end.toISOString(), allDay: false, roomIds } })).json()).event.id;
+    reasonEventId = await request(reasonTitle);
+    roomEventId = await request(roomTitle, [roomId]);
+    blankEventId = await request(blankTitle);
+    const context = await browser.newContext({ storageState: STORAGE_STATE_PATH });
+    page = await context.newPage();
+    await login(page);
+  });
+
+  test.afterAll(async () => {
+    try {
+      for (const id of [reasonEventId, roomEventId, blankEventId]) await ctx.delete(`${API}/content/events/${id}`, auth());
+      await ctx.delete(`${API}/content/rooms/${roomId}`, auth());
+      await ctx.delete(`${API}/membership/groups/${groupId}`, auth());
+    } catch { /* best effort */ }
+    await ctx?.dispose();
+    await page?.context().close();
+  });
+
+  const reject = async (testId: string, table: string, title: string, reason?: string) => {
+    const row = page.locator(`[data-testid="${table}"] tbody tr`).filter({ hasText: title });
+    await expect(row).toBeVisible({ timeout: 15000 });
+    await row.locator(`[data-testid="${testId}"]`).click();
+    if (reason) await page.locator('[data-testid="reject-request-reason"] textarea').first().fill(reason);
+    await page.locator('[data-testid="reject-request-confirm"]').click();
+    await expect(page.locator(`[data-testid="${table}"] tbody tr`).filter({ hasText: title })).toHaveCount(0, { timeout: 15000 });
+  };
+
+  test("staff reject requests from Approvals, with and without a reason", async () => {
+    await navigateToApprovals(page);
+    await reject(`reject-event-${reasonEventId}`, "pending-events-table", reasonTitle, eventReason);
+    const bookingRow = page.locator('[data-testid="pending-bookings-table"] tbody tr').filter({ hasText: roomTitle });
+    await expect(bookingRow).toBeVisible({ timeout: 15000 });
+    const bookingTestId = await bookingRow.locator('[data-testid^="reject-booking-"]').first().getAttribute("data-testid");
+    await reject(bookingTestId!, "pending-bookings-table", roomTitle, roomReason);
+    await reject(`reject-event-${blankEventId}`, "pending-events-table", blankTitle);
+  });
+
+  test("the requester's record shows why each request was rejected", async () => {
+    // The full list, so older seeded requests never push these out of the summary's latest five.
+    await page.goto(`/people/${personId}?view=requests`);
+    const table = page.getByTestId("person-requests-table");
+    await expect(table.locator("tbody tr").filter({ hasText: reasonTitle })).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId(`person-request-reason-${reasonEventId}`)).toHaveText(`Rejected: ${eventReason}`, { timeout: 15000 });
+    await expect(page.getByTestId(`person-request-reason-${roomEventId}`)).toHaveText(`${roomName} rejected: ${roomReason}`);
+    await expect(table.locator("tbody tr").filter({ hasText: blankTitle })).toContainText("Rejected");
+    await expect(page.getByTestId(`person-request-reason-${blankEventId}`)).toHaveCount(0);
+  });
+});
+
 // Booking blocks used white text on a pale green in dark mode, which was hard to read.
 test.describe("Availability booking colors", () => {
   const luminance = (rgb: string) => {
@@ -1119,5 +1206,182 @@ test.describe.serial("Change who a request is for", () => {
     await bookingRow.getByRole("link", { name: SEED_PEOPLE.DONALD }).click();
     await expect(page).toHaveURL(/\/people\/[\w-]+$/);
     await expect(page.getByTestId("person-requests-table").locator("tbody tr").filter({ hasText: eventTitle })).toBeVisible({ timeout: 15000 });
+  });
+});
+
+// #1729: deleting a room takes its requests with it, and room and resource requests have Edit and Delete in Approvals.
+test.describe.serial("Deleted rooms leave no blank requests in History", () => {
+  const API = process.env.API_BASE || "http://localhost:8084";
+  const stamp = Date.now();
+  const groupName = `Zacchaeus Cleanup Approvers ${stamp}`;
+  const keptRoom = `Zacchaeus Cleanup Kept Room ${stamp}`;
+  const goneRoom = `Zacchaeus Cleanup Gone Room ${stamp}`;
+  const eventTitle = `Zacchaeus Cleanup Event ${stamp}`;
+  let ctx: APIRequestContext;
+  let jwt: string;
+  let groupId: string;
+  let keptRoomId: string;
+  let goneRoomId: string;
+  let eventId: string;
+  let keptBookingId: string;
+  let page: Page;
+
+  const auth = () => ({ headers: { Authorization: "Bearer " + jwt } });
+  const historyRows = () => page.locator('[data-testid="history-bookings-table"] tbody tr').filter({ hasText: eventTitle });
+
+  test.beforeAll(async ({ browser, playwright }) => {
+    ctx = await playwright.request.newContext();
+    const body = await (await ctx.post(`${API}/membership/users/login`, { data: { email: "demo@b1.church", password: "password" } })).json();
+    jwt = ((body.userChurches || []).find((c: { church?: { id?: string } }) => c.church?.id === "CHU00000001") || body.userChurches[0]).jwt;
+    groupId = (await (await ctx.post(`${API}/membership/groups`, { ...auth(), data: [{ name: groupName, categoryName: "Approvals Test", tags: "standard" }] })).json())[0].id;
+    const rooms = await (await ctx.post(`${API}/content/rooms`, { ...auth(), data: [{ name: keptRoom, approvalGroupId: groupId }, { name: goneRoom, approvalGroupId: groupId }] })).json() as { id: string; name: string }[];
+    keptRoomId = rooms.find((r) => r.name === keptRoom)!.id;
+    goneRoomId = rooms.find((r) => r.name === goneRoom)!.id;
+    const start = new Date(eventStart);
+    start.setDate(start.getDate() + 14);
+    const end = new Date(eventEnd);
+    end.setDate(end.getDate() + 14);
+    eventId = (await (await ctx.post(`${API}/content/events`, { ...auth(), data: [{ groupId, title: eventTitle, start: start.toISOString(), end: end.toISOString(), allDay: false, visibility: "public" }] })).json())[0].id;
+    const bookings = await (await ctx.post(`${API}/content/eventBookings`, { ...auth(), data: [{ eventId, roomId: keptRoomId }, { eventId, roomId: goneRoomId }] })).json() as { id: string; roomId: string }[];
+    for (const b of bookings) await ctx.post(`${API}/content/eventBookings/${b.id}/approve`, { ...auth(), data: {} });
+    keptBookingId = bookings.find((b) => b.roomId === keptRoomId)!.id;
+    const context = await browser.newContext({ storageState: STORAGE_STATE_PATH });
+    page = await context.newPage();
+    await login(page);
+  });
+
+  test.afterAll(async () => {
+    try {
+      await ctx.delete(`${API}/content/events/${eventId}`, auth());
+      await ctx.delete(`${API}/content/rooms/${keptRoomId}`, auth());
+      await ctx.delete(`${API}/content/rooms/${goneRoomId}`, auth());
+      await ctx.delete(`${API}/membership/groups/${groupId}`, auth());
+    } catch { /* best effort */ }
+    await ctx?.dispose();
+    await page?.context().close();
+  });
+
+  test("deleting a room removes its requests from History", async () => {
+    await navigateToRoomsResources(page);
+    await expect(page.locator(`[data-testid="edit-room-${goneRoomId}"]`)).toBeVisible({ timeout: 15000 });
+    await deleteViaEdit(page, page.locator(`[data-testid="edit-room-${goneRoomId}"]`), "delete-room-button");
+    await expect(page.locator('[data-testid="rooms-table"] tbody tr').filter({ hasText: goneRoom })).toHaveCount(0, { timeout: 15000 });
+    await navigateToApprovals(page);
+    await page.locator('[data-testid="approvals-history-pill"]').click();
+    await expect(historyRows().filter({ hasText: keptRoom })).toBeVisible({ timeout: 15000 });
+    await expect(historyRows()).toHaveCount(1);
+  });
+
+  test("a room request in History can be edited and deleted", async () => {
+    const row = historyRows().filter({ hasText: keptRoom });
+    await row.locator(`[data-testid="edit-booking-${keptBookingId}"]`).click();
+    await expect(page.locator('[data-testid="new-event-title-input"] input')).toHaveValue(eventTitle, { timeout: 15000 });
+    await page.locator('[data-testid="new-event-cancel-button"]').click();
+    await expect(page.locator('[data-testid="new-event-title-input"]')).toHaveCount(0);
+    await row.locator(`[data-testid="delete-booking-${keptBookingId}"]`).click();
+    await confirmDelete(page);
+    await expect(historyRows()).toHaveCount(0, { timeout: 15000 });
+  });
+});
+
+// ChurchAppsSupport#1676: staff and the requester talk about a request without deciding it.
+test.describe.serial("Event request discussion", () => {
+  const API = process.env.API_BASE || "http://localhost:8084";
+  const stamp = Date.now();
+  const eventTitle = `Zacchaeus Discussed Request ${stamp}`;
+  const staffMessage = `Please fill out the baptism form first ${stamp}`;
+  const requesterReply = `Done, thank you ${stamp}`;
+  let ctx: APIRequestContext;
+  let staffJwt: string;
+  let requesterJwt: string;
+  let outsiderJwt: string;
+  let eventId: string;
+  let conversationId: string;
+  let page: Page;
+
+  const bearer = (jwt: string) => ({ headers: { Authorization: "Bearer " + jwt } });
+  const churchJwt = async (email: string) => {
+    const body: { userChurches?: { jwt: string; church?: { id?: string } }[] } = await (await ctx.post(`${API}/membership/users/login`, { data: { email, password: "password" } })).json();
+    const churches = body.userChurches || [];
+    return (churches.find((c) => c.church?.id === "CHU00000001") || churches[0]).jwt;
+  };
+  const discussLink = () => page.locator(`[data-testid="discuss-event-${eventId}"]`);
+
+  test.beforeAll(async ({ browser, playwright }) => {
+    ctx = await playwright.request.newContext();
+    staffJwt = await churchJwt("demo@b1.church");
+    // Neither has a calendar permission: volunteer makes the request, counter is an unrelated member.
+    requesterJwt = await churchJwt("volunteer@b1.church");
+    outsiderJwt = await churchJwt("counter@b1.church");
+    const start = new Date();
+    start.setDate(start.getDate() + 13);
+    start.setHours(18, 0, 0, 0);
+    const end = new Date(start);
+    end.setHours(19);
+    eventId = (await (await ctx.post(`${API}/content/events/request`, { ...bearer(requesterJwt), data: { title: eventTitle, start: start.toISOString(), end: end.toISOString(), allDay: false } })).json()).event.id;
+    const context = await browser.newContext({ storageState: STORAGE_STATE_PATH });
+    page = await context.newPage();
+    await login(page);
+  });
+
+  test.afterAll(async () => {
+    try {
+      await ctx.delete(`${API}/content/events/${eventId}`, bearer(staffJwt));
+    } catch { /* best effort */ }
+    await ctx?.dispose();
+    await page?.context().close();
+  });
+
+  test("Discuss posts a message to the requester and leaves the request pending", async () => {
+    await navigateToApprovals(page);
+    const row = page.locator('[data-testid="pending-events-table"] tbody tr').filter({ hasText: eventTitle });
+    await expect(row).toBeVisible({ timeout: 15000 });
+    await expect(discussLink()).toHaveText("Discuss");
+    await discussLink().click();
+    const dialog = page.locator('[data-testid="request-discussion-dialog"]');
+    await expect(dialog).toContainText("Discuss request");
+    await expect(dialog.locator('[data-testid="request-discussion-subject"]')).toContainText(eventTitle);
+    const composer = dialog.locator('textarea[name="noteText"]').first();
+    await composer.fill(staffMessage);
+    const saved = page.waitForResponse((r) => r.url().includes("/messaging/messages") && r.request().method() === "POST" && r.ok());
+    await dialog.locator("button").filter({ has: page.locator('text="send"') }).last().click();
+    await saved;
+    await expect(dialog.getByText(staffMessage)).toBeVisible({ timeout: 15000 });
+    await page.locator('[data-testid="request-discussion-close"]').click();
+    await expect(dialog).toHaveCount(0);
+    await expect(row).toBeVisible();
+    await expect(discussLink()).toHaveText("Discuss (1)", { timeout: 15000 });
+  });
+
+  test("the requester is notified with a link to the request and can read and answer the thread", async () => {
+    const notifications: { message?: string; link?: string }[] = await (await ctx.get(`${API}/messaging/notifications/my`, bearer(requesterJwt))).json();
+    const notice = (notifications || []).find((n) => n.message === `New message: ${eventTitle} (event request)`);
+    expect(notice?.link).toBe(`/mobile/myRequests?request=${eventId}`);
+
+    const threads = await ctx.get(`${API}/messaging/conversations/CHU00000001/eventRequest/${eventId}`, bearer(requesterJwt));
+    expect(threads.status()).toBe(200);
+    conversationId = (await threads.json())[0].id;
+    const messages: { content?: string }[] = await (await ctx.get(`${API}/messaging/messages/conversation/${conversationId}`, bearer(requesterJwt))).json();
+    expect(messages.map((m) => m.content)).toContain(staffMessage);
+
+    const reply = await ctx.post(`${API}/messaging/messages`, { ...bearer(requesterJwt), data: [{ conversationId, content: requesterReply }] });
+    expect(reply.status()).toBe(200);
+  });
+
+  test("a member who did not make the request cannot read, post to or count the thread", async () => {
+    expect((await ctx.get(`${API}/messaging/conversations/CHU00000001/eventRequest/${eventId}`, bearer(outsiderJwt))).status()).toBe(401);
+    expect((await ctx.get(`${API}/messaging/messages/conversation/${conversationId}`, bearer(outsiderJwt))).status()).toBe(401);
+    expect((await ctx.post(`${API}/messaging/messages`, { ...bearer(outsiderJwt), data: [{ conversationId, content: "let me in" }] })).status()).toBe(401);
+    expect(await (await ctx.get(`${API}/messaging/conversations/eventRequests/counts?eventIds=${eventId}`, bearer(outsiderJwt))).json()).toEqual([]);
+  });
+
+  test("the reply shows in the thread, which a notification link opens directly", async () => {
+    await page.goto(`/calendars/approvals?request=${eventId}`);
+    const dialog = page.locator('[data-testid="request-discussion-dialog"]');
+    await expect(dialog.getByText(requesterReply)).toBeVisible({ timeout: 15000 });
+    await expect(dialog.getByText(staffMessage)).toBeVisible();
+    await page.locator('[data-testid="request-discussion-close"]').click();
+    await expect(page).toHaveURL(/\/calendars\/approvals$/);
+    await expect(discussLink()).toHaveText("Discuss (2)", { timeout: 15000 });
   });
 });

@@ -1,7 +1,7 @@
 # ==========================================
 # Build Stage
 # ==========================================
-FROM node:22-slim AS build
+FROM node:24-slim AS build
 
 WORKDIR /app
 
@@ -30,7 +30,7 @@ RUN yarn build
 # ==========================================
 # Production Stage
 # ==========================================
-FROM node:22-slim
+FROM node:24-slim
 
 # Install static web server
 RUN npm install -g serve@14.2.6

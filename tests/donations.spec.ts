@@ -341,17 +341,17 @@ test.describe("Donations summary and fund detail (read-only)", () => {
 
 // Edge-case extensions: gaps from .notes/B1Admin-test-coverage-gaps.md §3 (donations).
 test.describe("Donations — navigation and listing extras", () => {
-  test("Donations primary page exposes Funds, Batches, Statements, Stripe Import secondary nav", async ({ page }) => {
+  test("Donations primary page exposes Funds, Batches, Statements, Import Missing Gifts secondary nav", async ({ page }) => {
     await expect((await siblingNav(page)).getByText("Funds").first()).toBeVisible({ timeout: 15000 });
     await expect((await siblingNav(page)).getByText("Batches").first()).toBeVisible();
     await expect((await siblingNav(page)).getByText("Giving Statements").first()).toBeVisible();
-    await expect((await siblingNav(page)).getByText("Stripe Import").first()).toBeVisible();
+    await expect((await siblingNav(page)).getByText("Import Missing Gifts").first()).toBeVisible();
   });
 
-  test("Stripe Import secondary nav item navigates to /donations/stripe-import", async ({ page }) => {
-    await (await siblingNav(page)).getByText("Stripe Import").first().click();
+  test("Import Missing Gifts secondary nav item opens the import page", async ({ page }) => {
+    await (await siblingNav(page)).getByText("Import Missing Gifts").first().click();
     await page.waitForURL(/\/donations\/stripe-import/, { timeout: 10000 });
-    await expect(page).toHaveURL(/\/donations\/stripe-import/);
+    await expect(page.locator("#page-header-title")).toHaveText("Import Missing Gifts", { timeout: 10000 });
   });
 
   test("Funds list page shows the seed General Fund", async ({ page }) => {
@@ -390,15 +390,15 @@ test.describe("Donations — navigation and listing extras", () => {
     await expect(urlField).toHaveCount(0);
   });
 
-  test("Batches list page exposes Add Batch and Stripe import affordances", async ({ page }) => {
+  test("Batches list page exposes Add Batch and Import missing gifts affordances", async ({ page }) => {
     const batchesBtn = (await siblingNav(page)).getByText("Batches").first();
     await batchesBtn.click();
     await page.waitForURL(/\/donations\/batches/, { timeout: 10000 });
     // Either an "Add" button or "+" icon button on the batches page.
     const addBtn = page.locator("button").getByText(/Add/).first();
     await expect(addBtn).toBeVisible({ timeout: 10000 });
-    // Stripe import link is shown on Batches page (see donation-statements.spec for the navigation).
-    await expect(page.locator("a").filter({ hasText: /Import missing Stripe transactions/i }).first())
+    // The import link is shown on Batches page (see donation-statements.spec for the navigation).
+    await expect(page.locator("a").filter({ hasText: /^Import missing gifts$/i }).first())
       .toBeVisible({ timeout: 10000 });
   });
 
@@ -1138,8 +1138,8 @@ plainTest.describe("Print colors in dark mode", () => {
   });
 });
 
-// ChurchAppsSupport#1279: Edit Donations closes a counted batch; the seeded Donation Counter
-// (counter@b1.church, Donald Clark: Enter Donations + View Donations) can only work while it is open.
+// ChurchAppsSupport#1279, #1703: Edit Donations closes a counted batch; the seeded Donation Counter
+// (counter@b1.church, Donald Clark: Enter Donations only) opens and works in open batches and never sees closed ones.
 const LOCK_BATCH_NAME = "Zebedee Counting Batch";
 const COUNTER_EMAIL = "counter@b1.church";
 
@@ -1210,25 +1210,32 @@ test.describe.serial("Batch close and reopen", () => {
     await expect(page.getByTestId("donation-row-" + donationId).getByRole("button", { name: "Edit" })).toBeVisible();
 
     await page.goto("/donations/batches");
+    await page.getByTestId("batch-status-pill-closed").click({ timeout: 15000 });
     const row = page.locator("tr").filter({ has: page.getByRole("link", { name: LOCK_BATCH_NAME }) });
     await expect(row.getByTestId("batch-row-status")).toHaveText("Closed", { timeout: 15000 });
   });
 
-  test("Enter Donations cannot add to or change a closed batch", async ({ browser }) => {
+  test("Enter Donations does not see or change a closed batch", async ({ browser }) => {
     const page = await counterPage(browser);
+    await page.goto("/donations/batches");
+    await expect(page.getByTestId("add-batch-button")).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText(LOCK_BATCH_NAME)).toHaveCount(0);
+    await expect(page.getByTestId("batch-status-pills")).toHaveCount(0);
+    await expect(page.getByTestId("print-batches-button")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Export/ })).toHaveCount(0);
+
     await page.goto(`/donations/batches/${batchId}`);
-    await expect(page.locator("#page-header-title")).toHaveText(LOCK_BATCH_NAME, { timeout: 15000 });
-    await expect(page.getByTestId("batch-closed-notice")).toBeVisible();
-    await expect(page.getByTestId("donation-row-" + donationId)).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId("donation-row-" + donationId).getByRole("button", { name: "Edit" })).toHaveCount(0);
+    await expect(page.getByTestId("permission-denied")).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId("donation-row-" + donationId)).toHaveCount(0);
     await expect(page.getByTestId("batch-add-donation-button")).toHaveCount(0);
-    await expect(page.getByTestId("edit-batch-button")).toHaveCount(0);
     await expect(page.getByTestId("reopen-batch-button")).toHaveCount(0);
 
     const ctx = await request.newContext();
     const auth = await apiAuthAs(ctx, COUNTER_EMAIL);
     const res = await ctx.post(`${API_BASE}/giving/donations`, { ...auth, data: [{ id: donationId, batchId, donationDate: "2025-11-09", amount: 5, method: "Check" }] });
     expect(res.status()).toBe(403);
+    expect((await ctx.get(`${API_BASE}/giving/donations?batchId=${batchId}`, auth)).status()).toBe(401);
+    expect((await ctx.get(`${API_BASE}/giving/donationbatches/${batchId}`, auth)).status()).toBe(404);
     await ctx.dispose();
     await page.context().close();
   });
@@ -1242,13 +1249,19 @@ test.describe.serial("Batch close and reopen", () => {
     await expect(page.getByTestId("close-batch-button")).toBeVisible();
   });
 
-  test("Enter Donations adds and fixes donations in an open batch but cannot close it", async ({ browser }) => {
+  test("Enter Donations opens an open batch, adds and fixes donations, but cannot close it", async ({ browser }) => {
     const page = await counterPage(browser);
-    await page.goto(`/donations/batches/${batchId}`);
+    await page.goto("/donations/batches");
+    await page.getByRole("link", { name: LOCK_BATCH_NAME }).click({ timeout: 15000 });
     await expect(page.locator("#page-header-title")).toHaveText(LOCK_BATCH_NAME, { timeout: 15000 });
     await expect(page.getByTestId("batch-add-donation-button")).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId("donation-row-" + donationId).getByRole("button", { name: "Edit" })).toBeVisible();
     await expect(page.getByTestId("close-batch-button")).toHaveCount(0);
+
+    // The edit form loads the gift and its fund split.
+    await page.getByTestId("donation-row-" + donationId).getByRole("button", { name: "Edit" }).click();
+    await expect(page.locator('input[name="amount"]').first()).toHaveValue("50", { timeout: 15000 });
+    await page.getByRole("button", { name: "Cancel" }).click();
 
     await page.locator("button").getByText("Anonymous").click();
     await page.locator('[data-testid="bulk-donation-amount"] input').fill("12.00");
@@ -1260,9 +1273,9 @@ test.describe.serial("Batch close and reopen", () => {
   });
 });
 
-// Stripe-only tools follow the church's gateway: Grace (CHU00000001) uses Stripe, so the tools above stay;
-// here /gateways answers with a Paystack gateway, as for a church that does not give through Stripe.
-test.describe("Donations — Stripe tools hidden for non-Stripe gateways", () => {
+// Import Missing Gifts follows the church's gateway: Grace (CHU00000001) uses Stripe, so the tools above stay;
+// here /gateways answers with a Paystack gateway, which cannot list its past transactions.
+test.describe("Donations — Import Missing Gifts hidden for gateways that cannot import", () => {
   test.beforeEach(async ({ page }) => {
     await page.route(/\/giving\/gateways$/, async (route) => {
       if (route.request().method() !== "GET") return route.continue();
@@ -1272,16 +1285,40 @@ test.describe("Donations — Stripe tools hidden for non-Stripe gateways", () =>
     await expect(page.locator("button").getByText(/Add/).first()).toBeVisible({ timeout: 15000 });
   });
 
-  test("Batches page hides the Import missing Stripe transactions button", async ({ page }) => {
+  test("Batches page hides the Import missing gifts button", async ({ page }) => {
     await expect(page.getByTestId("print-batches-button")).toBeVisible({ timeout: 10000 });
-    await expect(page.locator("a").filter({ hasText: /Import missing Stripe transactions/i })).toHaveCount(0);
+    await expect(page.locator("a").filter({ hasText: /Import missing/i })).toHaveCount(0);
   });
 
-  test("Donations secondary nav hides Stripe Import but keeps the other items", async ({ page }) => {
+  test("Donations secondary nav hides Import Missing Gifts but keeps the other items", async ({ page }) => {
     const nav = await siblingNav(page);
     await expect(nav.getByText("Batches").first()).toBeVisible({ timeout: 10000 });
     await expect(nav.getByText("Giving Statements").first()).toBeVisible();
-    await expect(nav.getByText("Stripe Import")).toHaveCount(0);
+    await expect(nav.getByText("Import Missing Gifts")).toHaveCount(0);
+  });
+});
+
+// ChurchAppsSupport#1764: a Kingdom Funding church can pull in gifts the gateway took but B1 never recorded.
+// /gateways answers with a Kingdom Funding gateway in the page only; the demo gateway is not changed.
+test.describe("Donations — Import Missing Gifts for Kingdom Funding", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.route(/\/giving\/gateways$/, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      await route.fulfill({ json: [{ id: "GAT00000003", provider: "kingdomfunding", publicKey: "tok_test", currency: "USD" }] });
+    });
+    await page.goto("/donations/batches");
+    await expect(page.locator("button").getByText(/Add/).first()).toBeVisible({ timeout: 15000 });
+  });
+
+  test("Batches page links to Import missing gifts", async ({ page }) => {
+    await expect(page.locator("a").filter({ hasText: /^Import missing gifts$/i })).toBeVisible({ timeout: 10000 });
+  });
+
+  test("secondary nav opens the Import Missing Gifts page", async ({ page }) => {
+    await (await siblingNav(page)).getByText("Import Missing Gifts").first().click();
+    await page.waitForURL(/\/donations\/stripe-import/, { timeout: 10000 });
+    await expect(page.locator("#page-header-title")).toHaveText("Import Missing Gifts", { timeout: 10000 });
+    await expect(page.getByText(/Stripe/)).toHaveCount(0);
   });
 });
 

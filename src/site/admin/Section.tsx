@@ -42,6 +42,9 @@ interface Props {
   isSectionEditing?: boolean;
 }
 
+// Custom CSS class names entered by the site admin; keep only valid identifiers.
+const customClasses = (value: unknown) => (typeof value === "string" ? value : "").split(/\s+/).filter(c => /^-?[_a-zA-Z][_a-zA-Z0-9-]*$/.test(c)).join(" ");
+
 export const Section: React.FC<Props> = props => {
   const [isDragging, setIsDragging] = useState(false);
   const sectionContentRef = useRef<HTMLDivElement | null>(null);
@@ -98,22 +101,6 @@ export const Section: React.FC<Props> = props => {
         wrapper.setAttribute("data-element-id", element.id);
       }
     });
-
-    if (!isEditing) return;
-
-    const iframes = Array.from(
-      sectionContentRef.current.querySelectorAll(".elementWrapper.rawHTML iframe")
-    ) as HTMLIFrameElement[];
-
-    iframes.forEach(iframe => {
-      iframe.style.pointerEvents = "none";
-    });
-
-    return () => {
-      iframes.forEach(iframe => {
-        iframe.style.pointerEvents = "";
-      });
-    };
   }, [isEditing, rawHtmlKey]);
 
   // Stamp type labels onto wrappers so the hover CSS chip (content: attr(data-el-label)) can render them.
@@ -181,8 +168,19 @@ export const Section: React.FC<Props> = props => {
     return null;
   };
 
+  // Some renderers (Embedded Page) put the el-{id} on a child that fills the wrapper. With editor frames
+  // ignoring the pointer, the click lands on the wrapper instead, so resolve it to that wrapper's own el- node.
+  const resolveClickTarget = (target: HTMLElement): HTMLElement => {
+    const wrapper = target.closest(".elementWrapper") as HTMLElement | null;
+    if (!wrapper) return target;
+    const elAncestor = target.closest('[id^="el-"]');
+    if (elAncestor && wrapper.contains(elAncestor)) return target;
+    const own = Array.from(wrapper.querySelectorAll('[id^="el-"]')).find(n => n.closest(".elementWrapper") === wrapper) as HTMLElement | undefined;
+    return own || target;
+  };
+
   const handleSectionClick = (event: React.MouseEvent) => {
-    const target = event.target as HTMLElement;
+    const target = resolveClickTarget(event.target as HTMLElement);
     const rawHtmlWrapper = target.closest(".elementWrapper.rawHTML") as HTMLElement;
     if (rawHtmlWrapper) {
       const rawHtmlElement = findRawHtmlElementByWrapper(rawHtmlWrapper);
@@ -242,7 +240,7 @@ export const Section: React.FC<Props> = props => {
   const handleSectionDoubleClick = (event: React.MouseEvent) => {
     if (!props.onElementDoubleClick) return;
 
-    const target = event.target as HTMLElement;
+    const target = resolveClickTarget(event.target as HTMLElement);
     const rawHtmlWrapper = target.closest(".elementWrapper.rawHTML") as HTMLElement;
     if (rawHtmlWrapper) {
       const rawHtmlElement = findRawHtmlElementByWrapper(rawHtmlWrapper);
@@ -354,6 +352,8 @@ export const Section: React.FC<Props> = props => {
 
   const getVideoClassName = () => {
     let result = "sectionVideo";
+    const custom = customClasses(props.section.answers?.cssClass);
+    if (custom) result += " " + custom;
     if (props.section.textColor === "light") result += " sectionDark";
     if (props.first) result += " sectionFirst";
     if (props.onEdit) result += " sectionWrapper";
@@ -372,6 +372,8 @@ export const Section: React.FC<Props> = props => {
 
   const getClassName = () => {
     let result = "section";
+    const custom = customClasses(props.section.answers?.cssClass);
+    if (custom) result += " " + custom;
     if ((props.section.background || "").indexOf("/") > -1) result += " sectionBG";
     if (props.section.textColor === "light") result += " sectionDark";
     if (props.first) result += " sectionFirst";
