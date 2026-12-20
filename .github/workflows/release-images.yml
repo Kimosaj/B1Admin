@@ -9,13 +9,13 @@ on:
         description: "Bundle version (e.g. 2026.10.1)"
         required: true
       api_ref:
-        description: "ChurchApps/Api git ref"
+        description: "Kimosaj/Api git ref"
         default: main
       b1app_ref:
-        description: "ChurchApps/B1App git ref"
+        description: "Kimosaj/B1App git ref"
         default: main
       b1admin_ref:
-        description: "ChurchApps/B1Admin git ref"
+        description: "Kimosaj/B1Admin git ref"
         default: main
       verify_only:
         description: "Run clean Ubuntu tests without publishing images or a release"
@@ -56,13 +56,13 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: ChurchApps/Api
+          repository: Kimosaj/Api
           ref: ${{ inputs.api_ref }}
           path: Api
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: ChurchApps/B1App
+          repository: Kimosaj/B1App
           ref: ${{ inputs.b1app_ref }}
           path: B1App
           persist-credentials: false
@@ -150,10 +150,11 @@ jobs:
             [[ "$ref" =~ ^[A-Za-z0-9_./-]+$ ]] || exit 1
           done
           case "${{ matrix.image }}" in
-            b1-api) echo "repo=ChurchApps/Api" >> $GITHUB_OUTPUT; echo "ref=$API_REF" >> $GITHUB_OUTPUT ;;
-            b1-admin) echo "repo=ChurchApps/B1Admin" >> $GITHUB_OUTPUT; echo "ref=$B1ADMIN_REF" >> $GITHUB_OUTPUT ;;
-            b1-app) echo "repo=ChurchApps/B1App" >> $GITHUB_OUTPUT; echo "ref=$B1APP_REF" >> $GITHUB_OUTPUT ;;
+            b1-api) echo "repo=Kimosaj/Api" >> $GITHUB_OUTPUT; echo "ref=$API_REF" >> $GITHUB_OUTPUT ;;
+            b1-admin) echo "repo=Kimosaj/B1Admin" >> $GITHUB_OUTPUT; echo "ref=$B1ADMIN_REF" >> $GITHUB_OUTPUT ;;
+            b1-app) echo "repo=Kimosaj/B1App" >> $GITHUB_OUTPUT; echo "ref=$B1APP_REF" >> $GITHUB_OUTPUT ;;
           esac
+
       - uses: actions/checkout@v4
         with:
           repository: ${{ steps.src.outputs.repo }}
@@ -180,12 +181,15 @@ jobs:
           esac
       - name: Record commit
         run: mkdir -p /tmp/meta && git rev-parse HEAD > "/tmp/meta/${{ matrix.image }}.sha"
+
       - uses: docker/setup-buildx-action@v3
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
@@ -194,8 +198,10 @@ jobs:
           platforms: linux/${{ matrix.platform.arch }}
           labels: org.opencontainers.image.version=${{ inputs.version }}
           outputs: type=image,name=${{ needs.prep.outputs.ns }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+
       - name: Save digest
         run: echo "${{ steps.build.outputs.digest }}" > "/tmp/meta/${{ matrix.image }}.${{ matrix.platform.arch }}.digest"
+
       - uses: actions/upload-artifact@v4
         with:
           name: meta-${{ matrix.image }}-${{ matrix.platform.arch }}
@@ -213,12 +219,15 @@ jobs:
           pattern: meta-*
           path: /tmp/meta
           merge-multiple: true
+
       - uses: docker/setup-buildx-action@v3
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Create multi-arch manifests
         run: |
           set -e
@@ -228,6 +237,7 @@ jobs:
               "$NS/$image@$(cat /tmp/meta/$image.amd64.digest)" \
               "$NS/$image@$(cat /tmp/meta/$image.arm64.digest)"
           done
+
       - name: Write bundle manifest
         run: |
           {
@@ -242,6 +252,7 @@ jobs:
             done
           } > bundle.txt
           cat bundle.txt
+
       - name: GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
